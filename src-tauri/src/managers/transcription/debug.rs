@@ -270,8 +270,8 @@ pub struct DecodeDebugEvent {
     pub session_elapsed_ms: u32,
 }
 
-fn apply_thresholds(event: &mut DecodeDebugEvent) {
-    let t = chunking::thresholds(chunking::ChunkProfile::LIVE);
+fn apply_thresholds(event: &mut DecodeDebugEvent, profile: chunking::ChunkProfile) {
+    let t = chunking::thresholds(profile);
     event.target_secs = t.target_secs;
     event.max_chunk_secs = t.max_chunk_secs;
     event.min_chunk_secs = t.min_chunk_secs;
@@ -333,7 +333,7 @@ fn blank_event(session: u32, mode: &str, reason: &str) -> DecodeDebugEvent {
         stage: "recording".to_string(),
         session_elapsed_ms: 0,
     };
-    apply_thresholds(&mut event);
+    apply_thresholds(&mut event, chunking::ChunkProfile::LIVE);
     event
 }
 
@@ -441,6 +441,12 @@ impl DebugReporter {
             VadBackend::Silero => "silero".to_string(),
             VadBackend::Earshot => "earshot".to_string(),
         };
+        if mode == LiveDecode::Chunked {
+            apply_thresholds(
+                &mut event,
+                chunking::ChunkProfile::live_for(info.supports_long_form),
+            );
+        }
         apply_window(&mut event, &clock);
         Self::from_event(app, event, clock)
     }
@@ -648,6 +654,7 @@ fn apply_chunker(event: &mut DecodeDebugEvent, chunker: &Chunker, stage: &str, c
     event.vad_loaded = chunker.vad_loaded();
     event.vad_failed = chunker.vad_failed();
     event.stage = stage.to_string();
+    apply_thresholds(event, chunker.profile());
 }
 
 /// Fills the VAD fields from the chunker's per-frame speech probabilities:
@@ -667,7 +674,7 @@ fn apply_vad(event: &mut DecodeDebugEvent, chunker: &Chunker) {
         return;
     }
     let frame_secs = frame as f64 / RATE;
-    let threshold = chunking::thresholds(chunking::ChunkProfile::LIVE).vad_threshold;
+    let threshold = chunking::thresholds(chunker.profile()).vad_threshold;
     let speech_frames = probs.iter().filter(|&&p| p >= threshold).count();
     event.speech_secs = speech_frames as f64 * frame_secs;
     event.silence_secs = (probs.len() - speech_frames) as f64 * frame_secs;
@@ -711,7 +718,7 @@ fn apply_view(event: &mut DecodeDebugEvent, chunker: &Chunker, clock: &AudioCloc
         event.waveform.clear();
         return;
     }
-    let threshold = chunking::thresholds(chunking::ChunkProfile::LIVE).vad_threshold;
+    let threshold = chunking::thresholds(chunker.profile()).vad_threshold;
 
     // prefix[f] = speech-gated samples in frames [0, f).
     let mut prefix = Vec::with_capacity(probs.len() + 1);

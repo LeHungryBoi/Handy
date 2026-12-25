@@ -94,18 +94,21 @@ pub struct LiveBenchReport {
 }
 
 impl TranscriptionManager {
-    /// Feeds `audio` through the live chunked path (the live chunking profile
-    /// unless `profile` overrides it) as fast as the decoder consumes it, and
-    /// reports the timings a real-time session would have seen.
+    /// Feeds `audio` through the live chunked path (the model's live chunking
+    /// profile unless `profile` overrides it) as fast as the decoder consumes
+    /// it, and reports the timings a real-time session would have seen.
     pub fn bench_live_chunked(
         &self,
         audio: &[f32],
         model_id: &str,
-        profile: ChunkProfile,
+        profile: Option<ChunkProfile>,
     ) -> Result<LiveBenchReport> {
         let Some(info) = self.engine.loaded() else {
             anyhow::bail!("Model is not loaded for transcription.");
         };
+        // Match the app's live routing: native long-form models get the long
+        // profile, everything else the short live profile.
+        let profile = profile.unwrap_or_else(|| ChunkProfile::live_for(info.supports_long_form));
         let settings = get_settings(&self.app_handle);
         let backend = settings.vad_backend;
         let plan = self.language_plan(&settings, model_id, &info);

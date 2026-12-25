@@ -8,8 +8,8 @@ use crate::engine_supervisor::LoadedInfo;
 pub struct ModelTraits {
     /// Decodes audio incrementally as it is recorded.
     pub streaming: bool,
-    /// Keeps its accuracy on audio longer than its native window in one run
-    /// (whisper today).
+    /// Handles long audio itself in one run (whisper, cohere); batch stays a
+    /// single run, live uses the longer chunk profile.
     pub long_form: bool,
 }
 
@@ -46,12 +46,15 @@ pub enum BatchDecode {
     Whole,
 }
 
-/// Streaming wins: a streaming model handles long audio itself. Otherwise
-/// long audio is chunked unless the model keeps its accuracy on it.
+/// Streaming wins: a streaming model handles long audio itself. Otherwise,
+/// when long-form chunking is on, every non-streaming model decodes live in
+/// pause-cut chunks: short chunks for ordinary models, longer chunks for
+/// models with native long-form support (the profile is picked in `live.rs`
+/// from the model's traits). With chunking off, nothing decodes live.
 pub fn live_decode(model: ModelTraits, long_form_chunking: bool) -> LiveDecode {
     if model.streaming {
         LiveDecode::Stream
-    } else if long_form_chunking && !model.long_form {
+    } else if long_form_chunking {
         LiveDecode::Chunked
     } else {
         LiveDecode::None
@@ -65,5 +68,40 @@ pub fn batch_decode(model: ModelTraits, long_form_chunking: bool) -> BatchDecode
         BatchDecode::Chunked
     } else {
         BatchDecode::Whole
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn traits(streaming: bool, long_form: bool) -> ModelTraits {
+        ModelTraits {
+            streaming,
+            long_form,
+        }
+    }
+
+    #[test]
+    fn live_decode_chunks_every_non_streaming_model_when_enabled() {
+        // Native long-form models decode live with the long-chunk profile too.
+        assert_eq!(live_decode(traits(false, true), true), LiveDecode::Chunked);
+        assert_eq!(live_decode(traits(false, false), true), LiveDecode::Chunked);
+        // With chunking off nothing decodes live; batch runs after release.
+        assert_eq!(live_decode(traits(false, true), false), LiveDecode::None);
+        assert_eq!(live_decode(traits(false, false), false), LiveDecode::None);
+        // Streaming still wins.
+        assert_eq!(live_decode(traits(true, false), true), LiveDecode::Stream);
+        assert_eq!(live_decode(traits(true, true), true), LiveDecode::Stream);
+    }
+
+    #[test]
+    fn batch_decode_keeps_long_form_whole() {
+        assert_eq!(batch_decode(traits(false, true), true), BatchDecode::Whole);
+        assert_eq!(
+            batch_decode(traits(false, false), true),
+            BatchDecode::Chunked
+        );
+        assert_eq!(batch_decode(traits(false, true), false), BatchDecode::Whole);
     }
 }

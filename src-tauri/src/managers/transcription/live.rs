@@ -14,8 +14,8 @@ use super::{
     emit_stream_text, join_chunks, lock_perf, PreviewScript, RunOutcome, RunSetup,
     StreamFinalizeReply, StreamPerf, TranscriptionManager,
 };
+use crate::audio_toolkit::chunking::{thresholds, ChunkProfile};
 use crate::audio_toolkit::OutputLanguageEvidence;
-use crate::audio_toolkit::chunking::ChunkProfile;
 use crate::engine_supervisor::{EngineError, LoadedInfo, StreamHandle, StreamProgress};
 use crate::settings::{get_settings, AppSettings};
 
@@ -58,12 +58,20 @@ impl<'a> LiveSession<'a> {
                 // A stream's language is fixed before any audio, so it can't
                 // be detected; a detect plan falls back.
                 let setup = tm.setup_for(info, &settings, &plan, &[]);
-                let stream =
-                    StreamSession::begin(tm, info, &settings, &setup, model_id, debug)?;
+                let stream = StreamSession::begin(tm, info, &settings, &setup, model_id, debug)?;
                 LiveDecoder::Stream(stream, Box::new(setup))
             }
             LiveDecode::Chunked => {
-                info!("Live long-form chunking started (model '{}')", model_id);
+                let profile = ChunkProfile::live_for(info.supports_long_form);
+                let t = thresholds(profile);
+                info!(
+                    "Live chunked decoding started (model '{}', long_form={}, chunks target {:.0}s / max {:.0}s / min {:.0}s)",
+                    model_id,
+                    info.supports_long_form,
+                    t.target_secs,
+                    t.max_chunk_secs,
+                    t.min_chunk_secs,
+                );
                 let backend = settings.vad_backend;
                 LiveDecoder::Chunked(Box::new(ChunkedDecode::new(
                     tm,
@@ -75,7 +83,7 @@ impl<'a> LiveSession<'a> {
                     })),
                     model_id,
                     backend,
-                    ChunkProfile::LIVE,
+                    profile,
                     Some(debug),
                 )))
             }
