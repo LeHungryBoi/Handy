@@ -348,6 +348,10 @@
           "transcribe_with_post_process": {
             "name": "पोस्ट-प्रोसेसिंग हॉटकी",
             "description": "वैकल्पिक: एक अलग हॉटकी जो आपके ट्रांसक्रिप्शन पर हमेशा AI पोस्ट-प्रोसेसिंग लागू करती है."
+          },
+          "pasteboard": {
+            "name": "Pasteboard Shortcut",
+            "description": "Opens Handy's pasteboard of recent transcripts."
           }
         },
         "errors": {
@@ -996,5 +1000,13 @@
     "learnMore": "इसे कैसे ठीक करें",
     "recorderBlocked": "अभी शॉर्टकट रिकॉर्ड नहीं किए जा सकते — macOS Secure Input कुंजी इवेंट ब्लॉक कर रहा है. पहले Secure Input चेतावनी हल करें.",
     "dismiss": "खारिज करें"
+  },
+  "pasteboard": {
+    "title": "Handy Pasteboard",
+    "subtitle": "Recent transcripts from this session. Pick one to type it into the app you were in.",
+    "emptyTitle": "No transcripts yet",
+    "emptyBody": "Finish a dictation and it shows up here for this session. Handy keeps no audio for it.",
+    "footer": "Click a transcript, or press Enter, to type it into your previous app.",
+    "esc": "Esc to close"
   }
 }

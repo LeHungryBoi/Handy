@@ -348,6 +348,10 @@
           "transcribe_with_post_process": {
             "name": "Гаряча клавіша постобробки",
             "description": "Необов'язково: Спеціальна гаряча клавіша, яка завжди застосовує AI-постобробку до вашої транскрипції."
+          },
+          "pasteboard": {
+            "name": "Pasteboard Shortcut",
+            "description": "Opens Handy's pasteboard of recent transcripts."
           }
         },
         "errors": {
@@ -996,5 +1000,13 @@
     "learnMore": "Як це виправити",
     "recorderBlocked": "Зараз неможливо записати комбінацію — Secure Input у macOS блокує події клавіш. Спершу усуньте попередження про Secure Input.",
     "dismiss": "Приховати"
+  },
+  "pasteboard": {
+    "title": "Handy Pasteboard",
+    "subtitle": "Recent transcripts from this session. Pick one to type it into the app you were in.",
+    "emptyTitle": "No transcripts yet",
+    "emptyBody": "Finish a dictation and it shows up here for this session. Handy keeps no audio for it.",
+    "footer": "Click a transcript, or press Enter, to type it into your previous app.",
+    "esc": "Esc to close"
   }
 }

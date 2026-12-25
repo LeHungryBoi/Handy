@@ -733,10 +733,7 @@ impl ShortcutAction for TranscribeAction {
         // Capture this before finalizing the stream so every later working state
         // targets the same overlay that was shown for this transcription.
         let use_streaming_overlay = should_use_streaming_overlay(style, tm.is_streaming());
-        if matches!(
-            style,
-            OverlayStyle::Debug | OverlayStyle::DebugMinimal
-        ) {
+        if matches!(style, OverlayStyle::Debug | OverlayStyle::DebugMinimal) {
             // Keep the debug panel up while the last chunk finalizes.
             show_debug_panel(app, style == OverlayStyle::DebugMinimal);
         } else if use_streaming_overlay {
@@ -848,14 +845,9 @@ impl ShortcutAction for TranscribeAction {
                             );
 
                             if post_process {
-                                if matches!(
-                                    style,
-                                    OverlayStyle::Debug | OverlayStyle::DebugMinimal
-                                ) {
-                                    show_debug_panel(
-                                        &ah,
-                                        style == OverlayStyle::DebugMinimal,
-                                    );
+                                if matches!(style, OverlayStyle::Debug | OverlayStyle::DebugMinimal)
+                                {
+                                    show_debug_panel(&ah, style == OverlayStyle::DebugMinimal);
                                 } else if use_streaming_overlay {
                                     tm.emit_stream_working(StreamWorkKind::Polishing);
                                 } else {
@@ -912,6 +904,9 @@ impl ShortcutAction for TranscribeAction {
                             if final_text.is_empty() {
                                 finish_without_text(&ah, input_silent, sample_count, stop_time);
                             } else {
+                                // Handy's own pasteboard keeps the text for this
+                                // session, whether or not the paste itself lands.
+                                crate::pasteboard::record(&ah, &final_text);
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let post_process_failed = processed.post_process_failed;
@@ -1087,6 +1082,19 @@ impl ShortcutAction for CancelAction {
     }
 }
 
+// Pasteboard Action
+struct PasteboardAction;
+
+impl ShortcutAction for PasteboardAction {
+    fn start(&self, app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
+        crate::pasteboard::show_pasteboard(app);
+    }
+
+    fn stop(&self, _app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
+        // The picker responds to the press only.
+    }
+}
+
 // Test Action
 struct TestAction;
 
@@ -1126,6 +1134,10 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
     map.insert(
         "cancel".to_string(),
         Arc::new(CancelAction) as Arc<dyn ShortcutAction>,
+    );
+    map.insert(
+        "pasteboard".to_string(),
+        Arc::new(PasteboardAction) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "test".to_string(),

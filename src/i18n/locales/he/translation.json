@@ -348,6 +348,10 @@
           "transcribe_with_post_process": {
             "name": "קיצור לעיבוד משלים",
             "description": "אופציונלי: קיצור מקשים ייעודי שתמיד מפעיל עיבוד AI על התמלול."
+          },
+          "pasteboard": {
+            "name": "Pasteboard Shortcut",
+            "description": "Opens Handy's pasteboard of recent transcripts."
           }
         },
         "errors": {
@@ -996,5 +1000,13 @@
     "learnMore": "איך לתקן את זה",
     "recorderBlocked": "לא ניתן להקליט קיצורים כרגע — Secure Input של macOS חוסם אירועי מקשים. פתור תחילה את אזהרת Secure Input.",
     "dismiss": "התעלם"
+  },
+  "pasteboard": {
+    "title": "Handy Pasteboard",
+    "subtitle": "Recent transcripts from this session. Pick one to type it into the app you were in.",
+    "emptyTitle": "No transcripts yet",
+    "emptyBody": "Finish a dictation and it shows up here for this session. Handy keeps no audio for it.",
+    "footer": "Click a transcript, or press Enter, to type it into your previous app.",
+    "esc": "Esc to close"
   }
 }

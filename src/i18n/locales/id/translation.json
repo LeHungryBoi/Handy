@@ -348,6 +348,10 @@
           "transcribe_with_post_process": {
             "name": "Pintasan Pascaproses",
             "description": "Opsional: pintasan khusus yang selalu menerapkan pascaproses AI pada transkripsi Anda."
+          },
+          "pasteboard": {
+            "name": "Pasteboard Shortcut",
+            "description": "Opens Handy's pasteboard of recent transcripts."
           }
         },
         "errors": {
@@ -996,5 +1000,13 @@
     "learnMore": "Cara memperbaiki",
     "recorderBlocked": "Pintasan tidak dapat direkam saat ini — macOS Secure Input memblokir peristiwa tombol. Selesaikan peringatan Secure Input terlebih dahulu.",
     "dismiss": "Tutup"
+  },
+  "pasteboard": {
+    "title": "Handy Pasteboard",
+    "subtitle": "Recent transcripts from this session. Pick one to type it into the app you were in.",
+    "emptyTitle": "No transcripts yet",
+    "emptyBody": "Finish a dictation and it shows up here for this session. Handy keeps no audio for it.",
+    "footer": "Click a transcript, or press Enter, to type it into your previous app.",
+    "esc": "Esc to close"
   }
 }

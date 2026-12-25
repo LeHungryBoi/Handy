@@ -348,6 +348,10 @@
           "transcribe_with_post_process": {
             "name": "後処理のショートカット",
             "description": "文字起こしに常に AI 後処理を適用するキーボードショートカット。 (任意)"
+          },
+          "pasteboard": {
+            "name": "Pasteboard Shortcut",
+            "description": "Opens Handy's pasteboard of recent transcripts."
           }
         },
         "errors": {
@@ -996,5 +1000,13 @@
     "learnMore": "解決方法",
     "recorderBlocked": "現在ショートカットを記録できません。macOS の Secure Input がキーイベントをブロックしています。先に Secure Input の警告を解消してください。",
     "dismiss": "閉じる"
+  },
+  "pasteboard": {
+    "title": "Handy Pasteboard",
+    "subtitle": "Recent transcripts from this session. Pick one to type it into the app you were in.",
+    "emptyTitle": "No transcripts yet",
+    "emptyBody": "Finish a dictation and it shows up here for this session. Handy keeps no audio for it.",
+    "footer": "Click a transcript, or press Enter, to type it into your previous app.",
+    "esc": "Esc to close"
   }
 }

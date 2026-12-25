@@ -348,6 +348,10 @@
           "transcribe_with_post_process": {
             "name": "後處理快捷鍵",
             "description": "可選：專用快捷鍵，使用時一律對轉錄結果套用 AI 後處理"
+          },
+          "pasteboard": {
+            "name": "剪貼簿快捷鍵",
+            "description": "開啟 Handy 自有剪貼簿，查看最近的轉錄文字。"
           }
         },
         "errors": {
@@ -996,5 +1000,13 @@
     "learnMore": "如何解決",
     "recorderBlocked": "目前無法錄製快捷鍵——macOS 的 Secure Input 正在阻擋按鍵事件。請先解決 Secure Input 警告。",
     "dismiss": "關閉"
+  },
+  "pasteboard": {
+    "title": "Handy 剪貼簿",
+    "subtitle": "本次工作階段的最近轉錄。選擇一筆即可輸入到之前使用的應用程式。",
+    "emptyTitle": "尚無轉錄內容",
+    "emptyBody": "完成一次口述後，內容會保留在這裡直到本次工作階段結束。Handy 不會保留音訊。",
+    "footer": "點擊轉錄內容或按 Enter，將其輸入到先前的應用程式。",
+    "esc": "Esc 關閉"
   }
 }

@@ -27,7 +27,7 @@ first thing a future agent should read after `AGENTS.md`.
 | `upstream`                    | `https://github.com/cjpais/handy`                                                                                                                                                                                                     |
 | `origin`                      | `https://github.com/LeHungryBoi/Handy` (fork)                                                                                                                                                                                         |
 | `main`                        | Clean mirror of `upstream/main`; fork baseline is `cbde284e`                                                                                                                                                                          |
-| `debug-overlay`               | Active development branch; 13 fork commits on top of `cbde284e`; pushed to `origin/debug-overlay` (commits after `615abafb` may be local-only until pushed)                                                                           |
+| `debug-overlay`               | Active development branch; 15 fork commits on top of `cbde284e`; pushed to `origin/debug-overlay` (commits after `615abafb` may be local-only until pushed)                                                                           |
 | `cold-load-fix` (on `origin`) | Reference branch holding `61c3282f` ("keep live timelines up across model load and batch-only models"). That change was reverted from `debug-overlay`, then re-applied as `9feec631`; the branch is now redundant and can be deleted. |
 
 ## Fork commits on `debug-overlay` (newest first)
@@ -36,7 +36,8 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
 
 | Commit      | Subject                                                                                | What it does / why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Main files                                                                                                                                                                                                                                                     |
 | ----------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| this commit | `fix(debug): keep top timeline and VAD state live while a chunk decodes`               | `AudioClock` now keeps every scored frame of the recording (peaks + probs; the 12 s raw window is the tail of those vectors). The gated top timeline, playhead, waveform, VAD now/speech/silence/pause fields and the growing pending tail are computed from the clock's own VAD on both `audio_tick` (audio delivery thread) and worker snapshots, so the debug overlay stays live while the decode worker is busy and the chunker is behind its queue; only chunk cuts/chunk entries still wait for the chunker. Falls back to the chunker's frames if the clock VAD was never attached. | `src-tauri/src/managers/transcription/debug.rs`, `FORK_MAINTENANCE.md`                                                                                                                                                                                         |
+| this commit | `feat(pasteboard): add session-only Handy pasteboard with shortcut picker`            | Adds Handy's own pasteboard: an in-memory list of recent dictation texts (no audio, never written to disk, gone when Handy quits), separate from the system clipboard and from History. Every finished dictation with non-empty final text is recorded (deduped against the newest entry, capped at 50). A new `pasteboard` shortcut binding (default `ctrl+shift+f9` on Windows, `option+shift+f9` on macOS, `ctrl+alt+shift+f9` on Linux) opens/toggles a small always-on-top picker window (`pasteboard`); choosing an entry (click, ↑/↓ + Enter) hides the picker, hands focus back to the previously focused window, and types the transcript with the direct-typing path (`clipboard::type_text_direct`), so the system clipboard is never touched. Esc or the shortcut again closes the picker. The shortcut is editable in Settings → General. | `src-tauri/src/pasteboard.rs` (new), `src-tauri/src/actions.rs`, `src-tauri/src/clipboard.rs`, `src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `src-tauri/capabilities/default.json`, `src/pasteboard/*` (new), `vite.config.ts`, `src/components/settings/general/GeneralSettings.tsx`, `src/bindings.ts`, `src/i18n/locales/*/translation.json`, `FORK_MAINTENANCE.md` |
+| `b3582446`  | `fix(debug): keep top timeline and VAD state live while a chunk decodes`               | `AudioClock` now keeps every scored frame of the recording (peaks + probs; the 12 s raw window is the tail of those vectors). The gated top timeline, playhead, waveform, VAD now/speech/silence/pause fields and the growing pending tail are computed from the clock's own VAD on both `audio_tick` (audio delivery thread) and worker snapshots, so the debug overlay stays live while the decode worker is busy and the chunker is behind its queue; only chunk cuts/chunk entries still wait for the chunker. Falls back to the chunker's frames if the clock VAD was never attached. | `src-tauri/src/managers/transcription/debug.rs`, `FORK_MAINTENANCE.md`                                                                                                                                                                                         |
 | `54d4922e`  | `fix(live): use aggressive pause chunking for long-form models too`                    | Removes `LIVE_LONG`/`live_for`; native long-form models (Cohere, Whisper) now use the same aggressive `LIVE` profile as every other non-streaming model (`4/7/1.5`, eager): cut at the first confirmed pause after 1.5 s, any pause after 4 s, 7 s hard cap. `10/15/10` was rejected because a short sentence followed by a long pause was not processed until 10 s accumulated (bad release-to-text feel). `policy.rs` still routes all non-streaming models to live chunking when `long_form_chunking` is ON. | `src-tauri/src/audio_toolkit/chunking.rs`, `managers/transcription/{policy,live,bench,debug}.rs`, `lib.rs`, `cli.rs`                                                                                                                                           |
 | `83ad49b8`  | `feat(live): decode native long-form models live with longer chunks`                   | First cut of the long-form live idea: policy change so long-form models decode live, with `ChunkProfile::LIVE_LONG` (10/15/10 s, eager). Profile layout superseded by `54d4922e`; the policy change remains.                                                                                                                                                                                                                                                                                                    | `audio_toolkit/chunking.rs`, `managers/transcription/{policy,live,debug,bench}.rs`, `lib.rs`, `cli.rs`                                                                                                                                                         |
 | `9feec631`  | `fix(debug): keep live timelines up across model load and batch-only models`           | Cherry-pick of `61c3282f`: pre-load `waiting` debug reporter + raw-window VAD so the overlay stays alive while the model loads; batch-only monitor session (VAD-only chunker, `planned` chunks, `Ok(None)` → batch on release); fixed silence/blip pause cuts in the eager chunker; waveform bucketing fixes.                                                                                                                                                                                                   | `actions.rs`, `audio_toolkit/chunking.rs`, `managers/transcription.rs`, `managers/transcription/debug.rs`, `DebugOverlay.tsx`, `RecordingOverlay.css`, `bindings.ts`                                                                                           |
@@ -51,6 +52,31 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
 | `102936d2`  | `local: debug overlay, eager live chunking, live-chunk benchmark`                      | Base feature commit: debug overlay + `DecodeDebugEvent`/`DebugReporter`/`AudioClock`, eager live chunk profile (`ChunkProfile::LIVE`), headless benchmark CLI (`--bench-live`, `--chunk-secs`, `bench.rs`, `-f` etc.), `.cargo/config.toml` `/utf-8` flag for MSVC on ANSI codepages.                                                                                                                                                                                                                           | 23 files across `src-tauri/src/` and `src/overlay/`, `.cargo/config.toml`                                                                                                                                                                                      |
 
 ## Feature areas — where to look
+
+### Handy pasteboard (session-only recall picker)
+
+- `src-tauri/src/pasteboard.rs`: `Pasteboard` (`Mutex<VecDeque<PasteboardEntry>>`, max 50,
+  newest first, empty text ignored, consecutive repeats update timestamp), managed in
+  `initialize_core_logic`; `record()` is called from `actions.rs` with the dictation's
+  `final_text` (post-processed/hooked text, before paste) so an entry exists even when
+  pasting fails or `PasteMethod::None` is set. Nothing is persisted and no audio is kept.
+- Shortcut binding `pasteboard` (`settings.rs` default, `ACTIONS_MAP` → `PasteboardAction`
+  → `pasteboard::show_pasteboard`), editable via `ShortcutInput shortcutId="pasteboard"`
+  in `GeneralSettings.tsx`; i18n under `settings.general.shortcut.bindings.pasteboard`.
+- Window label `pasteboard` (Tauri capability `default.json` lists it), URL
+  `src/pasteboard/index.html`, created lazily, toggled by the shortcut, hidden on close
+  (the app-wide `CloseRequested` handler in `lib.rs` hides windows).
+- Picker (`src/pasteboard/Pasteboard.tsx`): loads `pasteboard_list`, refreshes on window
+  `focus` and the `pasteboard-refresh` event, ↑/↓ moves selection, Enter/click calls
+  `pasteboard_paste(id)`, Esc calls `pasteboard_hide()`. Text is shown newest first with
+  a time label; blank state explains entries last for this session.
+- `pasteboard_paste` hides the picker, spawns a thread that waits for focus to return
+  (Windows: `previous_foreground` captures/restores the foreground `HWND` around show/hide),
+  refuses elevated foreground windows with `PasteBlockedElevated`, then types the text
+  with `clipboard::type_text_direct` (the `PasteMethod::Direct` path, Linux typing tools
+  included) and raises `PasteFailed` on error. The system clipboard is never read or written.
+- `src/bindings.ts` was updated by hand for the three commands + `PasteboardEntry`; a
+  debug-dev run of the app regenerates it via specta.
 
 ### Debug overlay
 
@@ -241,14 +267,17 @@ wall-clock batch runs. The metric that matters for this fork is **release-to-tex
 3. `git checkout debug-overlay`; `git merge main` (merge, not rebase: the branch is
    pushed and built by CI). Resolve conflicts.
 4. Expect conflicts in fork-touched upstream files: `.cargo/config.toml`,
-   `src-tauri/src/{actions,cli,lib,overlay,settings}.rs`,
+   `src-tauri/src/{actions,cli,clipboard,lib,overlay,settings}.rs`,
+   `src-tauri/capabilities/default.json`,
    `src-tauri/src/audio_toolkit/chunking.rs`,
    `src-tauri/src/managers/{audio,transcription}.rs`,
    `src-tauri/src/managers/transcription/{chunked,live,debug,bench,policy}.rs`,
    `src-tauri/src/shortcut/mod.rs`, `src/components/settings/ShowOverlay.tsx`,
-   `src/i18n/locales/{en,zh}/translation.json`,
+   `src/components/settings/general/GeneralSettings.tsx`,
+   `src/i18n/locales/{en,zh}/translation.json`, `vite.config.ts`,
    `src/overlay/{DebugOverlay.tsx,RecordingOverlay.tsx,RecordingOverlay.css}`,
-   `src/bindings.ts`. Fork-only files (`bench.rs`, `commit-build.yml`,
+   `src/bindings.ts`. Fork-only files (`bench.rs`, `pasteboard.rs`,
+   `src/pasteboard/*`, `commit-build.yml`,
    `scripts/handy-gh-build.ps1`, this file) should merge cleanly. Note `policy.rs` is
    an upstream file that the fork now edits (long-form models also live-chunk).
 5. After merging: run `bun run lint`, `bun run check:translations`,

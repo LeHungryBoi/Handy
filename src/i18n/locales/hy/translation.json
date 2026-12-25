@@ -348,6 +348,10 @@
           "transcribe_with_post_process": {
             "name": "Հետմշակման արագ ստեղն",
             "description": "Ընտրովի՝ առանձին արագ ստեղն, որը միշտ կատարում է ձեր տառադարձման ԱԲ հետմշակումը։"
+          },
+          "pasteboard": {
+            "name": "Pasteboard Shortcut",
+            "description": "Opens Handy's pasteboard of recent transcripts."
           }
         },
         "errors": {
@@ -996,5 +1000,13 @@
     "learnMore": "Ինչպես ուղղել",
     "recorderBlocked": "Այս պահին հնարավոր չէ գրանցել դյուրանցումներ — macOS-ի Secure Input-ն արգելափակում է ստեղների իրադարձությունները։ Նախ լուծեք Secure Input-ի խնդիրը։",
     "dismiss": "Փակել"
+  },
+  "pasteboard": {
+    "title": "Handy Pasteboard",
+    "subtitle": "Recent transcripts from this session. Pick one to type it into the app you were in.",
+    "emptyTitle": "No transcripts yet",
+    "emptyBody": "Finish a dictation and it shows up here for this session. Handy keeps no audio for it.",
+    "footer": "Click a transcript, or press Enter, to type it into your previous app.",
+    "esc": "Esc to close"
   }
 }

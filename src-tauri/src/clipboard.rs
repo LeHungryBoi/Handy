@@ -831,6 +831,20 @@ fn paste_direct(
     })
 }
 
+/// Types `text` into the focused app without reading or writing the system
+/// clipboard. Uses the same direct-typing path as `PasteMethod::Direct`
+/// (including the Linux typing tools) and the user's configured tool.
+pub fn type_text_direct(text: &str, app_handle: &AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let typing_tool = get_settings(app_handle).typing_tool;
+    paste_direct(
+        text,
+        app_handle,
+        #[cfg(target_os = "linux")]
+        typing_tool,
+    )
+}
+
 pub(crate) fn send_return_key(enigo: &mut Enigo, key_type: AutoSubmitKey) -> Result<(), String> {
     match key_type {
         AutoSubmitKey::Enter => {

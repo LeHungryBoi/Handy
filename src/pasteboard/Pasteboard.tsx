@@ -1,0 +1,121 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { listen } from "@tauri-apps/api/event";
+import { commands, type PasteboardEntry } from "@/bindings";
+import "./Pasteboard.css";
+
+const REFRESH_EVENT = "pasteboard-refresh";
+
+const formatTime = (timestamp: number): string =>
+  new Date(timestamp * 1000).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+const Pasteboard: React.FC = () => {
+  const { t } = useTranslation();
+  const [entries, setEntries] = useState<PasteboardEntry[]>([]);
+  const [selected, setSelected] = useState(0);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const entries = await commands.pasteboardList();
+      setEntries(entries);
+      setSelected(0);
+    } catch (error) {
+      console.error("Failed to load the pasteboard:", error);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const unlisten = listen(REFRESH_EVENT, () => {
+      load();
+    });
+    window.addEventListener("focus", load);
+    return () => {
+      unlisten.then((stop) => stop()).catch(console.error);
+      window.removeEventListener("focus", load);
+    };
+  }, [load]);
+
+  const choose = useCallback((id: number) => {
+    commands.pasteboardPaste(id).catch(console.error);
+  }, []);
+
+  const close = useCallback(() => {
+    commands.pasteboardHide().catch(console.error);
+  }, []);
+
+  const activeIndex =
+    entries.length === 0 ? -1 : Math.min(selected, entries.length - 1);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close();
+      } else if (event.key === "ArrowDown" && entries.length > 0) {
+        event.preventDefault();
+        setSelected((index) => Math.min(index + 1, entries.length - 1));
+      } else if (event.key === "ArrowUp" && entries.length > 0) {
+        event.preventDefault();
+        setSelected((index) => Math.max(index - 1, 0));
+      } else if (event.key === "Enter" && activeIndex >= 0) {
+        event.preventDefault();
+        choose(entries[activeIndex].id);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeIndex, choose, close, entries]);
+
+  useEffect(() => {
+    const node = listRef.current?.querySelector<HTMLElement>(
+      `[data-pb-index="${activeIndex}"]`,
+    );
+    node?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex]);
+
+  return (
+    <div className="pb-root">
+      <header className="pb-header">
+        <div className="pb-title">{t("pasteboard.title")}</div>
+        <div className="pb-subtitle">{t("pasteboard.subtitle")}</div>
+      </header>
+
+      {entries.length === 0 ? (
+        <div className="pb-empty">
+          <div className="pb-empty-title">{t("pasteboard.emptyTitle")}</div>
+          <div className="pb-empty-body">{t("pasteboard.emptyBody")}</div>
+        </div>
+      ) : (
+        <div className="pb-list" ref={listRef} role="listbox">
+          {entries.map((entry, index) => (
+            <button
+              key={entry.id}
+              type="button"
+              role="option"
+              aria-selected={index === activeIndex}
+              data-pb-index={index}
+              className={`pb-item${index === activeIndex ? " selected" : ""}`}
+              onClick={() => choose(entry.id)}
+              onMouseEnter={() => setSelected(index)}
+            >
+              <span className="pb-text">{entry.text}</span>
+              <span className="pb-time">{formatTime(entry.timestamp)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <footer className="pb-footer">
+        <span className="pb-footer-hint">{t("pasteboard.footer")}</span>
+        <span className="pb-footer-keys">{t("pasteboard.esc")}</span>
+      </footer>
+    </div>
+  );
+};
+
+export default Pasteboard;

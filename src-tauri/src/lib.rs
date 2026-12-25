@@ -20,6 +20,7 @@ mod memory;
 mod notices;
 mod overlay;
 mod paste_tx;
+mod pasteboard;
 pub mod portable;
 #[cfg(target_os = "linux")]
 mod primary_selection;
@@ -220,6 +221,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
     app_handle.manage(tray::TrayState::new());
+    app_handle.manage(pasteboard::Pasteboard::new());
     app_handle.manage(TranscriptionJobManager::new(app_handle));
 
     // Note: Shortcuts are NOT initialized here.
@@ -853,6 +855,9 @@ pub fn run(cli_args: CliArgs) {
             commands::history::update_history_limit,
             commands::history::update_recording_retention_period,
             helpers::clamshell::is_laptop,
+            pasteboard::pasteboard_list,
+            pasteboard::pasteboard_paste,
+            pasteboard::pasteboard_hide,
             notices::get_active_notices,
             notices::dismiss_notice,
             notices::dismiss_overlay_notice,
