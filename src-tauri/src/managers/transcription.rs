@@ -154,6 +154,9 @@ struct Route {
     /// Set by `cancel_stream`, so the worker drops audio still queued ahead
     /// of the `Cancel` instead of decoding it.
     cancelled: Arc<AtomicBool>,
+    /// Worker this route belongs to, so a superseded worker never touches a
+    /// newer session's router state.
+    worker_id: u64,
 }
 
 impl StreamRouter {
@@ -172,20 +175,36 @@ impl StreamRouter {
         Arc::clone(&self.clock)
     }
 
-    /// Open a fresh command channel for a new streaming session, returning the
-    /// receiver the worker should drain and its cancel flag. `raw` picks
-    /// between every recorded frame (chunked live decode) and the recorder's
-    /// VAD-passed frames (streaming models). Caller must ensure no prior
-    /// channel is still open.
-    fn open(&self, raw: bool) -> (mpsc::Receiver<StreamCmd>, Arc<AtomicBool>) {
+    /// Whether `worker_id` still owns the open route.
+    fn is_current(&self, worker_id: u64) -> bool {
+        self.open.load(Ordering::Relaxed)
+            && self
+                .route
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|route| route.worker_id == worker_id)
+                .unwrap_or(false)
+    }
+
+    /// Open a fresh command channel for a new streaming session. Any previous
+    /// session's real-time debug reporter is stopped so its worker's late
+    /// snapshots can no longer reach the overlay. `raw` picks between every
+    /// recorded frame (chunked live decode) and the recorder's VAD-passed
+    /// frames (streaming models).
+    fn open(&self, raw: bool, worker_id: u64) -> (mpsc::Receiver<StreamCmd>, Arc<AtomicBool>) {
         self.clock.reset();
-        *self.debug.lock().unwrap() = None;
         self.raw.store(raw, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<StreamCmd>();
         let cancelled = Arc::new(AtomicBool::new(false));
-        *self.route.lock().unwrap() = Some(Route {
+        let mut route_guard = self.route.lock().unwrap();
+        if let Some(prev) = self.debug.lock().unwrap().take() {
+            prev.stop();
+        }
+        *route_guard = Some(Route {
             tx,
             cancelled: Arc::clone(&cancelled),
+            worker_id,
         });
         self.open.store(true, Ordering::Relaxed);
         (rx, cancelled)
@@ -195,28 +214,53 @@ impl StreamRouter {
     /// can send the final `Finalize`/`Cancel` command.
     fn take(&self) -> Option<Route> {
         self.open.store(false, Ordering::Relaxed);
-        *self.debug.lock().unwrap() = None;
-        self.route.lock().unwrap().take()
+        let taken = self.route.lock().unwrap().take();
+        // Real-time audio ticks stop, but the worker's own reporter stays
+        // enabled so finalize snapshots still reach the overlay.
+        let _ = self.debug.lock().unwrap().take();
+        taken
     }
 
-    /// Drop the channel and mark closed without sending a final command (used
-    /// when the worker exits without a finalize/cancel handshake).
-    fn clear(&self) {
-        self.open.store(false, Ordering::Relaxed);
-        *self.debug.lock().unwrap() = None;
-        *self.route.lock().unwrap() = None;
+    /// Drop the route if it still belongs to `worker_id` (a superseded worker
+    /// exiting never closes a newer session's route).
+    fn clear_for(&self, worker_id: u64) {
+        let mut route_guard = self.route.lock().unwrap();
+        let mine = route_guard
+            .as_ref()
+            .map(|route| route.worker_id == worker_id)
+            .unwrap_or(false);
+        if mine {
+            self.open.store(false, Ordering::Relaxed);
+            *route_guard = None;
+            if let Some(reporter) = self.debug.lock().unwrap().take() {
+                reporter.stop();
+            }
+        }
     }
 
-    /// The worker decided its decode mode: switch between raw frames and the
-    /// recorder's VAD-passed frames.
-    fn set_raw(&self, raw: bool) {
+    /// Attach the session's debug reporter for real-time audio ticks, only if
+    /// this worker still owns the route.
+    fn attach_session_for(
+        &self,
+        worker_id: u64,
+        raw: bool,
+        reporter: debug::DebugReporter,
+        window_vad: Option<Box<dyn crate::audio_toolkit::vad::SpeechScorer>>,
+    ) {
+        let route_guard = self.route.lock().unwrap();
+        if !self.open.load(Ordering::Relaxed)
+            || route_guard
+                .as_ref()
+                .map(|route| route.worker_id != worker_id)
+                .unwrap_or(true)
+        {
+            return;
+        }
         self.raw.store(raw, Ordering::Relaxed);
-    }
-
-    /// Attaches the session's debug reporter so the audio delivery thread can
-    /// advance the overlay's clock and waveform in real time.
-    fn set_debug(&self, reporter: Option<debug::DebugReporter>) {
-        *self.debug.lock().unwrap() = reporter;
+        if let Some(scorer) = window_vad {
+            self.clock.attach_vad(scorer);
+        }
+        *self.debug.lock().unwrap() = Some(reporter);
     }
 
     /// Forward a 16 kHz frame that passed the recorder's VAD to the active
@@ -880,19 +924,18 @@ impl TranscriptionManager {
     /// falls back to batch transcription. Frames sent before the decode begins
     /// queue on the channel and are not lost.
     pub fn start_stream(&self) {
-        if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
-            warn!("start_stream called while a stream worker is already active");
-            return;
+        // A previous session's worker may still be running (model still
+        // loading, or a quick tap then immediately recording again). Hand the
+        // router to the new recording instead of dropping its live decode:
+        // cancel the old channel, and make this worker the active one. An old
+        // worker's exit guard compares its own id, so it never clears ours.
+        if let Some(old) = self.router.take() {
+            old.cancelled.store(true, Ordering::Release);
+            let _ = old.tx.send(StreamCmd::Cancel);
+            warn!("start_stream superseded a previous session's live worker");
         }
         let worker_id = self.next_stream_worker_id.fetch_add(1, Ordering::Relaxed);
-        if self
-            .active_stream_worker
-            .compare_exchange(0, worker_id, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            warn!("start_stream lost a race with another stream worker");
-            return;
-        }
+        self.active_stream_worker.store(worker_id, Ordering::Release);
         // Chunked live decode wants every recorded frame, pauses included, so
         // the chunker's own VAD can see where the pauses are; streaming models
         // keep the recorder's VAD-gated frames.
@@ -902,7 +945,7 @@ impl TranscriptionManager {
             .get_model_info(&settings.selected_model)
             .map(|info| info.supports_streaming)
             .unwrap_or(false);
-        let (rx, cancelled) = self.router.open(!streaming);
+        let (rx, cancelled) = self.router.open(!streaming, worker_id);
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
@@ -936,6 +979,11 @@ impl TranscriptionManager {
 
         // The loaded model (not the ModelManager copy) is the source of truth
         // for run-path capabilities.
+        if !self.router.is_current(worker_id) {
+            // This session was superseded while waiting for the model; another
+            // worker owns the overlay and router now.
+            return;
+        }
         let Some(info) = self.engine.loaded() else {
             debug::emit_no_model(&self.app_handle, debug_session, &model_id);
             info!(
@@ -943,7 +991,7 @@ impl TranscriptionManager {
                  streaming is unavailable, using batch transcription",
                 model_id
             );
-            self.router.clear();
+            self.router.clear_for(worker_id);
             drain_until_finalize(rx);
             return;
         };
@@ -960,9 +1008,6 @@ impl TranscriptionManager {
         );
         let settings = get_settings(&self.app_handle);
         let mode = live_decode(ModelTraits::of(&info), settings.long_form_chunking);
-        // The loaded model decides for real: chunked decode takes raw audio,
-        // streaming takes VAD-gated frames.
-        self.router.set_raw(matches!(mode, LiveDecode::Chunked));
         let debug = debug::DebugReporter::new(
             &self.app_handle,
             debug_session,
@@ -972,21 +1017,26 @@ impl TranscriptionManager {
             &settings,
             self.router.clock(),
         );
-        debug.emit_initial();
-        if matches!(mode, LiveDecode::Chunked) {
-            // The raw input window of the debug overlay gets its own real-time
-            // VAD on the audio delivery thread, so its on/off colours stay
-            // live while the worker decodes a chunk.
-            if settings.overlay_style == OverlayStyle::Debug {
-                if let Ok(scorer) = create_detector(settings.vad_backend, &self.app_handle) {
-                    self.router.clock().attach_vad(scorer);
-                }
-            }
-            self.router.set_debug(Some(debug.clone()));
+        if !self.router.is_current(worker_id) {
+            debug.stop();
+            return;
         }
+        // The loaded model decides for real: chunked decode takes raw audio,
+        // streaming takes VAD-gated frames. The raw input window of the debug
+        // overlay gets its own real-time VAD on the audio delivery thread, so
+        // its on/off colours stay live while the worker decodes a chunk.
+        let raw = matches!(mode, LiveDecode::Chunked);
+        let window_vad = if raw && settings.overlay_style == OverlayStyle::Debug {
+            create_detector(settings.vad_backend, &self.app_handle).ok()
+        } else {
+            None
+        };
+        self.router
+            .attach_session_for(worker_id, raw, debug.clone(), window_vad);
+        debug.emit_initial();
         let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id, debug) else {
             // Nothing to decode live: the recording is transcribed in batch.
-            self.router.clear();
+            self.router.clear_for(worker_id);
             drain_until_finalize(rx);
             return;
         };

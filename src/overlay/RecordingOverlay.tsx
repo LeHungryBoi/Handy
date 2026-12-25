@@ -86,6 +86,7 @@ const RecordingOverlay: React.FC = () => {
   // Latest live-decode debug snapshot (only emitted while overlay_style is
   // debug); each event is a complete snapshot, so it replaces the old one.
   const [debugInfo, setDebugInfo] = useState<DecodeDebugEvent | null>(null);
+  const lastDebugSessionRef = useRef<number>(0);
   const [noticeWidth, setNoticeWidth] = useState<number>();
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
@@ -188,6 +189,10 @@ const RecordingOverlay: React.FC = () => {
       });
 
       const unlistenDebug = await events.decodeDebugEvent.listen((event) => {
+        // Ignore late snapshots from a session the router has already
+        // superseded (e.g. a quick tap-release before a recording).
+        if (event.payload.session < lastDebugSessionRef.current) return;
+        lastDebugSessionRef.current = event.payload.session;
         setDebugInfo(event.payload);
       });
 

@@ -464,6 +464,14 @@ impl DebugReporter {
 
     /// Locks the shared state, mutates it, and emits when `mutate` returns
     /// true. No-op while reporting is off.
+    /// Stops this reporter from emitting any more events (e.g. a newer
+    /// session took over the overlay). Used on session handoff so an older
+    /// worker's late snapshots never overwrite the active session's.
+    pub fn stop(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.enabled = false;
+    }
+
     fn update(&self, mutate: impl FnOnce(&mut Shared) -> bool) {
         let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if !shared.enabled {
