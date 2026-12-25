@@ -600,6 +600,38 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
     let load_ms = load_start.elapsed().as_millis() as u64;
     let bound_backend = tm.current_backend();
 
+    if args.bench_live {
+        let profile = match args.chunk_secs.as_deref() {
+            Some(spec) => match crate::managers::transcription::parse_chunk_profile(spec) {
+                Ok(profile) => profile,
+                Err(e) => {
+                    eprintln!("error: --chunk-secs: {}", e);
+                    return 2;
+                }
+            },
+            None => crate::audio_toolkit::chunking::ChunkProfile::LIVE,
+        };
+        let report = match tm.bench_live_chunked(&samples, &model_id, profile) {
+            Ok(report) => report,
+            Err(e) => {
+                eprintln!("error: --bench-live failed: {:#}", e);
+                return 1;
+            }
+        };
+        if args.json {
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => println!("{}", json),
+                Err(e) => {
+                    eprintln!("error: failed to serialize report: {}", e);
+                    return 1;
+                }
+            }
+        } else {
+            crate::managers::transcription::print_live_bench(&report);
+        }
+        return 0;
+    }
+
     let runs = args.repeat.unwrap_or(1).max(1);
     let mut times_ms: Vec<u64> = Vec::new();
     let mut text = String::new();
@@ -830,6 +862,7 @@ pub fn run(cli_args: CliArgs) {
             managers::transcription_jobs::TranscriptionJob,
             managers::transcription::StreamTextEvent,
             managers::transcription::StreamPhaseEvent,
+            managers::transcription::DecodeDebugEvent,
             transcription_coordinator::RecordingStateEvent,
             actions::TranscriptionCompleteEvent,
             notices::NoticesChanged,

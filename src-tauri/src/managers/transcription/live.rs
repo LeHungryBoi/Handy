@@ -8,12 +8,14 @@ use log::{debug, error, info};
 use transcribe_cpp::StreamOptions;
 
 use super::chunked::{ChunkSetup, ChunkedDecode, PendingSetup};
+use super::debug::DebugReporter;
 use super::policy::LiveDecode;
 use super::{
     emit_stream_text, join_chunks, lock_perf, PreviewScript, RunOutcome, RunSetup,
     StreamFinalizeReply, StreamPerf, TranscriptionManager,
 };
 use crate::audio_toolkit::OutputLanguageEvidence;
+use crate::audio_toolkit::chunking::ChunkProfile;
 use crate::engine_supervisor::{EngineError, LoadedInfo, StreamHandle, StreamProgress};
 use crate::settings::{get_settings, AppSettings};
 
@@ -41,6 +43,7 @@ impl<'a> LiveSession<'a> {
         mode: LiveDecode,
         info: &LoadedInfo,
         model_id: &str,
+        debug: DebugReporter,
     ) -> Option<Self> {
         if mode == LiveDecode::None {
             return None;
@@ -55,7 +58,8 @@ impl<'a> LiveSession<'a> {
                 // A stream's language is fixed before any audio, so it can't
                 // be detected; a detect plan falls back.
                 let setup = tm.setup_for(info, &settings, &plan, &[]);
-                let stream = StreamSession::begin(tm, info, &settings, &setup, model_id)?;
+                let stream =
+                    StreamSession::begin(tm, info, &settings, &setup, model_id, debug)?;
                 LiveDecoder::Stream(stream, Box::new(setup))
             }
             LiveDecode::Chunked => {
@@ -71,6 +75,8 @@ impl<'a> LiveSession<'a> {
                     })),
                     model_id,
                     backend,
+                    ChunkProfile::LIVE,
+                    Some(debug),
                 )))
             }
         };
@@ -150,6 +156,8 @@ struct StreamSession<'a> {
     /// In auto mode the model's own LID is the best remaining evidence; the
     /// snapshot is only materialized when it can change the outcome.
     want_language: bool,
+    /// Publishes stream counters to the debug overlay (no-op unless Debug).
+    debug: DebugReporter,
 }
 
 impl<'a> StreamSession<'a> {
@@ -159,6 +167,7 @@ impl<'a> StreamSession<'a> {
         settings: &AppSettings,
         setup: &RunSetup,
         model_id: &str,
+        debug: DebugReporter,
     ) -> Option<Self> {
         let output_language = setup.output_language(settings, None);
 
@@ -168,6 +177,7 @@ impl<'a> StreamSession<'a> {
         let on_progress = {
             let perf = Arc::clone(&perf);
             let app_handle = tm.app_handle.clone();
+            let debug = debug.clone();
             let preview_script = PreviewScript::new(settings.chinese_script, &output_language);
             move |progress: StreamProgress| {
                 let mut perf = lock_perf(&perf);
@@ -179,6 +189,7 @@ impl<'a> StreamSession<'a> {
                         preview_script.convert(&text.committed, &text.tentative);
                     emit_stream_text(&app_handle, &committed, &tentative);
                 }
+                debug.stream_tick(&perf, false);
                 perf.maybe_log();
             }
         };
@@ -212,6 +223,7 @@ impl<'a> StreamSession<'a> {
             stream,
             perf,
             want_language: matches!(output_language, OutputLanguageEvidence::Unknown),
+            debug: debug.clone(),
         })
     }
 
@@ -221,6 +233,7 @@ impl<'a> StreamSession<'a> {
     }
 
     fn finish(self) -> Result<Option<Decoded>, EngineError> {
+        self.debug.set_stage("finalizing");
         let result = match self.stream.finalize(self.want_language) {
             // After finalize the committed prefix holds the full text;
             // display() = committed + tentative is the safe read.
@@ -257,7 +270,12 @@ impl<'a> StreamSession<'a> {
             Ok(Some((text, _))) => text.len(),
             _ => 0,
         };
-        lock_perf(&self.perf).log_finalized(chars);
+        {
+            let perf = lock_perf(&self.perf);
+            perf.log_finalized(chars);
+            self.debug.stream_tick(&perf, true);
+        }
+        self.debug.set_stage("done");
         result
     }
 }

@@ -478,3 +478,641 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* ============================================================
+   Debug overlay — live decode debug panel (overlay_style: debug).
+   Window size is OVERLAY_DEBUG_WIDTH x OVERLAY_DEBUG_HEIGHT in overlay.rs;
+   the card fills it minus a small margin and is anchored to the screen edge.
+   ============================================================ */
+.dbg {
+  width: calc(100vw - 8px);
+  max-height: calc(100vh - 8px);
+  box-sizing: border-box;
+  margin: 0 4px;
+  padding: 10px 12px 12px;
+  border-radius: 14px;
+  background: var(--s-surface);
+  border: 1px solid var(--s-border);
+  color: var(--color-text);
+  font-family: var(--s-font);
+  font-size: 11px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+.dbg-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+}
+.dbg-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--s-muted);
+  white-space: nowrap;
+}
+.dbg-mode {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--s-hair);
+  color: var(--s-muted);
+  white-space: nowrap;
+  flex: none;
+}
+.dbg-mode-chunked,
+.dbg-mode-stream {
+  background: var(--s-accent-soft);
+  color: var(--color-text);
+}
+.dbg-mode-none {
+  background: var(--color-warning-wash);
+  color: var(--color-warning);
+}
+.dbg-grow {
+  flex: 1 1 auto;
+  min-width: 4px;
+}
+.dbg-model {
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+}
+.dbg-chip {
+  font-size: 9.5px;
+  color: var(--s-muted);
+  background: var(--s-hair);
+  padding: 1px 5px;
+  border-radius: 5px;
+  white-space: nowrap;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: none;
+}
+.dbg-x {
+  width: 20px;
+  height: 20px;
+}
+.dbg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-height: 0;
+  overflow: hidden;
+}
+.dbg-reason {
+  font-size: 10.5px;
+  color: var(--s-muted);
+  flex: none;
+}
+.dbg-note {
+  font-size: 11px;
+  color: var(--s-muted);
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--s-hair);
+}
+.dbg-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--s-hair);
+  flex: none;
+}
+.dbg-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.dbg-k {
+  flex: none;
+  width: 82px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--s-faint);
+}
+.dbg-row > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.dbg-busy {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+.dbg-vad-now {
+  font-weight: 700;
+  color: var(--color-text);
+}
+.dbg-vad-now.speech {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--s-accent-soft);
+}
+.dbg-vad-now.silence {
+  color: var(--s-muted);
+}
+.dbg-vad-now.idle {
+  font-weight: 600;
+  color: var(--s-muted);
+}
+.dbg-vad-now.failed {
+  color: var(--color-error);
+}
+.dbg-sub {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  color: var(--s-faint);
+}
+.dbg-hint {
+  font-size: 10px;
+  color: var(--s-faint);
+  margin-top: 2px;
+}
+/* Recording timeline block: time ruler, DAW-style track (chunk regions,
+   hatched pending tail, VAD-coloured waveform, cut lines, playhead) and a
+   legend/status row. */
+.dbg-tl {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px 5px;
+  border-radius: 8px;
+  background: var(--s-hair);
+  flex: none;
+  min-width: 0;
+  direction: ltr;
+}
+.dbg-ruler {
+  position: relative;
+  height: 12px;
+  font-size: 9px;
+  line-height: 12px;
+  color: var(--s-faint);
+  flex: none;
+}
+.dbg-tick {
+  position: absolute;
+  top: 0;
+  white-space: nowrap;
+}
+.dbg-tick.mid {
+  transform: translateX(-50%);
+}
+.dbg-tick.end {
+  transform: translateX(-100%);
+}
+.dbg-track {
+  position: relative;
+  width: 100%;
+  height: 38px;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.12);
+  background: color-mix(in srgb, var(--color-text) 7%, transparent);
+  box-shadow: inset 0 0 0 1px var(--s-border);
+  overflow: hidden;
+  flex: none;
+}
+.dbg-tl.placeholder .dbg-track {
+  background: transparent;
+  border: 1px dashed var(--s-border);
+  box-sizing: border-box;
+  box-shadow: none;
+}
+/* Ruler gridlines behind the regions. */
+.dbg-grid {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(128, 128, 128, 0.18);
+  background: color-mix(in srgb, var(--color-text) 9%, transparent);
+  z-index: 0;
+  pointer-events: none;
+}
+/* Chunk regions (translucent so the waveform stays readable on top). */
+.dbg-reg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  box-sizing: border-box;
+  z-index: 1;
+}
+.dbg-reg.done {
+  background: var(--s-accent-soft);
+  background: color-mix(in srgb, var(--s-accent) 26%, transparent);
+  box-shadow: inset 0 0 0 1px var(--s-accent-soft);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--s-accent) 45%, transparent);
+}
+.dbg-reg.decoding {
+  background: var(--color-warning-wash);
+  background: color-mix(in srgb, var(--color-warning) 24%, transparent);
+  animation: dbg-pulse 0.9s ease-in-out infinite;
+}
+.dbg-reg.failed {
+  background: var(--color-error-wash);
+  background: color-mix(in srgb, var(--color-error) 28%, transparent);
+}
+.dbg-reg.pending {
+  background: rgba(128, 128, 128, 0.16);
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--color-text) 22%, transparent) 0 3px,
+    transparent 3px 6px
+  );
+}
+.dbg-reg.pending.vad-failed {
+  background: rgba(128, 128, 128, 0.16);
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--color-warning) 42%, transparent) 0 3px,
+    transparent 3px 6px
+  );
+  border: 1px dashed var(--color-warning);
+}
+/* Waveform: one bar per bucket (grouped when dense), centred vertically. */
+.dbg-wave {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  z-index: 2;
+  pointer-events: none;
+}
+.dbg-wb {
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  border-radius: 0.5px;
+}
+.dbg-wb.speech {
+  background: var(--s-accent);
+}
+.dbg-wb.dim {
+  background: rgba(128, 128, 128, 0.45);
+  background: color-mix(in srgb, var(--color-text) 42%, transparent);
+}
+.dbg-wb.silence {
+  background: rgba(128, 128, 128, 0.22);
+  background: color-mix(in srgb, var(--color-text) 18%, transparent);
+}
+.dbg-wb.unscored {
+  background: rgba(128, 128, 128, 0.3);
+  background: color-mix(in srgb, var(--color-text) 28%, transparent);
+}
+/* Chunk index labels above the waveform. */
+.dbg-reg-lbl {
+  position: absolute;
+  top: 2px;
+  margin-left: 3px;
+  z-index: 3;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--s-muted);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.dbg-reg-lbl.done {
+  color: var(--color-text);
+}
+.dbg-reg-lbl.decoding {
+  color: var(--color-warning);
+}
+.dbg-reg-lbl.failed {
+  color: var(--color-error);
+}
+/* Cut lines: bright full-height line at each chunk boundary + top notch. */
+.dbg-cut {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--color-text);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--color-text) 55%, transparent);
+  z-index: 4;
+  pointer-events: none;
+}
+.dbg-cut::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-top: 6px solid var(--color-text);
+}
+/* Playhead: accent line at recorded_secs with a "now" time tag. */
+.dbg-ph {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--s-accent);
+  box-shadow: 0 0 6px var(--s-accent);
+  z-index: 5;
+  pointer-events: none;
+}
+.dbg-ph-lbl {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  padding: 0 4px;
+  height: 13px;
+  line-height: 13px;
+  border-radius: 3px;
+  background: var(--s-accent);
+  color: #2c2b29;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.dbg-ph.right .dbg-ph-lbl {
+  left: auto;
+  right: 4px;
+}
+.dbg-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  font-size: 10px;
+  color: var(--s-muted);
+  min-width: 0;
+}
+.dbg-leg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.dbg-leg-sw {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+}
+.dbg-leg-sw.done {
+  background: var(--s-accent-soft);
+  background: color-mix(in srgb, var(--s-accent) 30%, transparent);
+  box-shadow: inset 0 0 0 1px var(--s-accent-soft);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--s-accent) 55%, transparent);
+}
+.dbg-leg-sw.decoding {
+  background: var(--color-warning);
+  animation: dbg-pulse 0.9s ease-in-out infinite;
+}
+.dbg-leg-sw.pending {
+  background: rgba(128, 128, 128, 0.28);
+  background: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--color-text) 30%, transparent) 0 2px,
+    transparent 2px 4px
+  );
+  box-shadow: inset 0 0 0 1px var(--s-border);
+}
+.dbg-leg-sw.pending.vad-failed {
+  box-shadow: inset 0 0 0 1px var(--color-warning);
+}
+.dbg-leg-decoding {
+  color: var(--color-text);
+}
+.dbg-leg-vad {
+  white-space: normal;
+}
+.dbg-leg-idle {
+  color: var(--s-faint);
+}
+.dbg-leg-now {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  background: var(--s-surface);
+  box-shadow: inset 0 0 0 1px var(--s-border);
+  color: var(--s-muted);
+}
+.dbg-leg-now.speech {
+  background: var(--s-accent-soft);
+  box-shadow: none;
+  color: var(--color-text);
+}
+.dbg-leg-now.failed {
+  background: var(--color-error-wash);
+  box-shadow: none;
+  color: var(--color-error);
+}
+/* Raw input monitor: a short sliding window of the last `window_secs` of raw
+   microphone audio, right-aligned (newest at the right edge). Bars are coloured
+   by the VAD decision for that frame: accent = VAD on (speech), faint grey =
+   VAD off (noise/background), dim = in between. Unlike the gated track above,
+   it keeps scrolling while you are silent. Total height ~29px incl. caption. */
+.dbg-raw {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 8px 3px;
+  border-radius: 8px;
+  background: var(--s-hair);
+  box-shadow: inset 0 0 0 1px var(--s-border);
+  flex: none;
+  min-width: 0;
+  direction: ltr;
+}
+.dbg-raw-cap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 11px;
+  font-size: 9px;
+  line-height: 11px;
+  color: var(--s-faint);
+  min-width: 0;
+  white-space: nowrap;
+}
+.dbg-raw-title {
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dbg-raw-time {
+  color: var(--s-faint);
+  flex: none;
+}
+.dbg-raw-now {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: var(--s-surface);
+  box-shadow: inset 0 0 0 1px var(--s-border);
+  color: var(--s-muted);
+}
+.dbg-raw-now.speech {
+  background: var(--s-accent-soft);
+  box-shadow: none;
+  color: var(--color-text);
+}
+.dbg-raw-now.silence,
+.dbg-raw-now.idle {
+  color: var(--s-muted);
+}
+.dbg-raw-now.failed {
+  background: var(--color-error-wash);
+  box-shadow: none;
+  color: var(--color-error);
+}
+.dbg-raw-track {
+  position: relative;
+  width: 100%;
+  height: 12px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.1);
+  background: color-mix(in srgb, var(--color-text) 5%, transparent);
+  overflow: hidden;
+  flex: none;
+}
+.dbg-raw-b {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  min-width: 0.5px;
+  border-radius: 0.5px;
+  pointer-events: none;
+}
+.dbg-raw-b.speech {
+  background: var(--s-accent);
+}
+.dbg-raw-b.dim {
+  background: rgba(128, 128, 128, 0.45);
+  background: color-mix(in srgb, var(--color-text) 42%, transparent);
+}
+.dbg-raw-b.silence {
+  background: rgba(128, 128, 128, 0.22);
+  background: color-mix(in srgb, var(--color-text) 16%, transparent);
+}
+.dbg-raw-b.unscored {
+  background: rgba(128, 128, 128, 0.14);
+  background: color-mix(in srgb, var(--color-text) 12%, transparent);
+}
+/* "now" tick on the right edge: the window scrolls right to left. */
+.dbg-raw-now-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 1px;
+  background: var(--s-accent);
+  background: color-mix(in srgb, var(--s-accent) 55%, transparent);
+  pointer-events: none;
+}
+@keyframes dbg-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+.dbg-chunks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.dbg-chunks::-webkit-scrollbar {
+  display: none;
+}
+.dbg-empty {
+  font-size: 10.5px;
+  color: var(--s-faint);
+  padding: 2px 0;
+}
+.dbg-chunk {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  flex: none;
+  min-width: 0;
+}
+.dbg-chunk.done {
+  background: var(--s-hair);
+}
+.dbg-chunk.decoding {
+  background: var(--s-accent-soft);
+}
+.dbg-chunk.failed {
+  background: var(--color-error-wash);
+}
+.dbg-chunk.pending {
+  border: 1px dashed var(--s-border);
+}
+.dbg-cidx {
+  flex: none;
+  width: 18px;
+  font-weight: 700;
+  color: var(--s-muted);
+}
+.dbg-crange {
+  flex: none;
+}
+.dbg-cdur {
+  flex: none;
+  color: var(--s-faint);
+}
+.dbg-cstate {
+  flex: none;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--s-muted);
+}
+.dbg-cstate.done {
+  color: var(--color-text);
+}
+.dbg-cstate.decoding {
+  color: var(--s-accent);
+  animation: dbg-pulse 0.9s ease-in-out infinite;
+}
+.dbg-cstate.failed {
+  color: var(--color-error);
+}
+.dbg-cmeta {
+  min-width: 0;
+  color: var(--s-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

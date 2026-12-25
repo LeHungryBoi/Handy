@@ -66,6 +66,8 @@ pub type LevelCallback = Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>;
 /// Receives each 16 kHz mono frame that passes the recording's VAD policy, in
 /// order. Used to feed live streaming transcription as audio arrives.
 pub type AudioFrameCallback = Arc<dyn Fn(&[f32]) + Send + Sync + 'static>;
+// The same callback type also carries the raw, un-gated frames (silence
+// included) for live chunked decoding, whose own VAD needs the pauses.
 
 /// What a finished recording hands back.
 pub struct CapturedAudio {
@@ -87,6 +89,9 @@ pub struct CaptureSink {
     visualizer: AudioVisualiser,
     on_levels: LevelCallback,
     on_audio: AudioFrameCallback,
+    /// Every frame as captured, before the VAD policy drops silence: what live
+    /// chunked decoding needs to see pauses.
+    on_raw_audio: AudioFrameCallback,
     /// Signalled on the first chunk: the device is delivering audio. Silence
     /// counts; readiness is not speech.
     ready: Option<mpsc::Sender<()>>,
@@ -106,6 +111,7 @@ impl CaptureSink {
         policy: VadPolicy,
         on_levels: LevelCallback,
         on_audio: AudioFrameCallback,
+        on_raw_audio: AudioFrameCallback,
         ready: mpsc::Sender<()>,
     ) -> Self {
         if policy != VadPolicy::Disabled {
@@ -125,6 +131,7 @@ impl CaptureSink {
             ),
             on_levels,
             on_audio,
+            on_raw_audio,
             ready: Some(ready),
             samples: Vec::new(),
             heard_sound: false,
@@ -183,6 +190,9 @@ impl Sink for CaptureSink {
         if let Some(levels) = self.visualizer.feed(real) {
             (self.on_levels)(levels);
         }
+        // Live chunked decoding gets every frame, pauses included; the router
+        // decides whether this session wants them or the VAD-gated ones.
+        (self.on_raw_audio)(real);
 
         if self.policy == VadPolicy::Disabled {
             Self::emit(&mut self.samples, &self.on_audio, real);

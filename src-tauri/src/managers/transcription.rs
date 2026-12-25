@@ -12,18 +12,19 @@ use crate::language_detection::speech::speech_head;
 use crate::language_detection::{
     IdentifyError, LanguageDecision, LanguageDetector, LanguageSource, Plan,
 };
-use crate::managers::audio::{create_smoothed_detector, AudioRecordingManager};
+use crate::managers::audio::{create_detector, create_smoothed_detector, AudioRecordingManager};
 use crate::managers::model::ModelManager;
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::overlay;
 use crate::settings::{
-    get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
+    get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, OverlayStyle,
+    TranscribeAcceleratorSetting,
 };
 use anyhow::Result;
 use chunked::{ChunkSetup, ChunkedDecode};
 use live::LiveSession;
 use log::{debug, error, info, warn};
-use policy::{batch_decode, live_decode, BatchDecode, ModelTraits};
+use policy::{batch_decode, live_decode, BatchDecode, LiveDecode, ModelTraits};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -35,11 +36,15 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
 use transcribe_cpp::{Backend, RunOptions, Task, Transcript};
 
+mod bench;
 mod chunked;
+mod debug;
 mod job;
 mod live;
 pub mod policy;
 
+pub use bench::{parse_chunk_profile, print_report as print_live_bench};
+pub use debug::DecodeDebugEvent;
 pub use job::ChunkControl;
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -131,6 +136,16 @@ pub struct StreamRouter {
     /// True while a stream is pending or active (channel is open). The audio
     /// callback checks this first to avoid the mutex lock when no stream runs.
     open: Arc<AtomicBool>,
+    /// Whether the worker wants the raw, un-gated audio (chunked live decode:
+    /// the chunker's own VAD needs the pauses) instead of the recorder's
+    /// VAD-passed frames (streaming models).
+    raw: AtomicBool,
+    /// Real-time audio clock and waveform for the debug overlay, fed with the
+    /// raw frames on the audio delivery thread.
+    clock: Arc<debug::AudioClock>,
+    /// The debug reporter of the active session, so the audio delivery thread
+    /// can advance the overlay's playhead while the worker decodes a chunk.
+    debug: Mutex<Option<debug::DebugReporter>>,
 }
 
 /// One streaming worker's command channel.
@@ -146,13 +161,26 @@ impl StreamRouter {
         Self {
             route: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
+            raw: AtomicBool::new(true),
+            clock: Arc::new(debug::AudioClock::new()),
+            debug: Mutex::new(None),
         }
     }
 
+    /// The live audio clock (raw samples counted since `open`).
+    pub fn clock(&self) -> Arc<debug::AudioClock> {
+        Arc::clone(&self.clock)
+    }
+
     /// Open a fresh command channel for a new streaming session, returning the
-    /// receiver the worker should drain and its cancel flag. Caller must
-    /// ensure no prior channel is still open.
-    fn open(&self) -> (mpsc::Receiver<StreamCmd>, Arc<AtomicBool>) {
+    /// receiver the worker should drain and its cancel flag. `raw` picks
+    /// between every recorded frame (chunked live decode) and the recorder's
+    /// VAD-passed frames (streaming models). Caller must ensure no prior
+    /// channel is still open.
+    fn open(&self, raw: bool) -> (mpsc::Receiver<StreamCmd>, Arc<AtomicBool>) {
+        self.clock.reset();
+        *self.debug.lock().unwrap() = None;
+        self.raw.store(raw, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<StreamCmd>();
         let cancelled = Arc::new(AtomicBool::new(false));
         *self.route.lock().unwrap() = Some(Route {
@@ -167,6 +195,7 @@ impl StreamRouter {
     /// can send the final `Finalize`/`Cancel` command.
     fn take(&self) -> Option<Route> {
         self.open.store(false, Ordering::Relaxed);
+        *self.debug.lock().unwrap() = None;
         self.route.lock().unwrap().take()
     }
 
@@ -174,17 +203,48 @@ impl StreamRouter {
     /// when the worker exits without a finalize/cancel handshake).
     fn clear(&self) {
         self.open.store(false, Ordering::Relaxed);
+        *self.debug.lock().unwrap() = None;
         *self.route.lock().unwrap() = None;
     }
 
-    /// Forward a 16 kHz frame to the active streaming worker. Cheap no-op (a
-    /// single relaxed atomic load) when no stream is pending.
-    pub fn feed(&self, frame: &[f32]) {
-        if !self.open.load(Ordering::Relaxed) {
+    /// The worker decided its decode mode: switch between raw frames and the
+    /// recorder's VAD-passed frames.
+    fn set_raw(&self, raw: bool) {
+        self.raw.store(raw, Ordering::Relaxed);
+    }
+
+    /// Attaches the session's debug reporter so the audio delivery thread can
+    /// advance the overlay's clock and waveform in real time.
+    fn set_debug(&self, reporter: Option<debug::DebugReporter>) {
+        *self.debug.lock().unwrap() = reporter;
+    }
+
+    /// Forward a 16 kHz frame that passed the recorder's VAD to the active
+    /// streaming worker (streaming models only). Cheap no-op when no stream is
+    /// pending or the worker wants raw audio.
+    pub fn feed_gated(&self, frame: &[f32]) {
+        if !self.open.load(Ordering::Relaxed) || self.raw.load(Ordering::Relaxed) {
             return;
         }
         if let Some(route) = self.route.lock().unwrap().as_ref() {
             let _ = route.tx.send(StreamCmd::Feed(frame.to_vec()));
+        }
+    }
+
+    /// Forward a raw 16 kHz frame (silence included) to the active streaming
+    /// worker (chunked live decode only), advancing the audio clock and the
+    /// debug overlay's waveform. Cheap no-op when no stream is pending or the
+    /// worker wants VAD-gated audio.
+    pub fn feed_raw(&self, frame: &[f32]) {
+        if !self.open.load(Ordering::Relaxed) || !self.raw.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(route) = self.route.lock().unwrap().as_ref() {
+            self.clock.push(frame);
+            let _ = route.tx.send(StreamCmd::Feed(frame.to_vec()));
+            if let Some(debug) = self.debug.lock().unwrap().as_ref() {
+                debug.audio_tick();
+            }
         }
     }
 
@@ -833,7 +893,16 @@ impl TranscriptionManager {
             warn!("start_stream lost a race with another stream worker");
             return;
         }
-        let (rx, cancelled) = self.router.open();
+        // Chunked live decode wants every recorded frame, pauses included, so
+        // the chunker's own VAD can see where the pauses are; streaming models
+        // keep the recorder's VAD-gated frames.
+        let settings = get_settings(&self.app_handle);
+        let streaming = self
+            .model_manager
+            .get_model_info(&settings.selected_model)
+            .map(|info| info.supports_streaming)
+            .unwrap_or(false);
+        let (rx, cancelled) = self.router.open(!streaming);
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
@@ -851,6 +920,8 @@ impl TranscriptionManager {
             active_stream_worker: Arc::clone(&self.active_stream_worker),
             stream_active: Arc::clone(&self.stream_active),
         };
+        let debug_session = worker_id as u32;
+        debug::emit_waiting(&self.app_handle, debug_session);
 
         // Wait for any in-progress model load to finish (start_stream races the
         // background load kicked off when recording starts).
@@ -866,6 +937,7 @@ impl TranscriptionManager {
         // The loaded model (not the ModelManager copy) is the source of truth
         // for run-path capabilities.
         let Some(info) = self.engine.loaded() else {
+            debug::emit_no_model(&self.app_handle, debug_session, &model_id);
             info!(
                 "Live preview: model '{}' is not a loaded transcribe-cpp model; \
                  streaming is unavailable, using batch transcription",
@@ -886,11 +958,33 @@ impl TranscriptionManager {
             caps.supports_translate,
             caps.languages,
         );
-        let mode = live_decode(
-            ModelTraits::of(&info),
-            get_settings(&self.app_handle).long_form_chunking,
+        let settings = get_settings(&self.app_handle);
+        let mode = live_decode(ModelTraits::of(&info), settings.long_form_chunking);
+        // The loaded model decides for real: chunked decode takes raw audio,
+        // streaming takes VAD-gated frames.
+        self.router.set_raw(matches!(mode, LiveDecode::Chunked));
+        let debug = debug::DebugReporter::new(
+            &self.app_handle,
+            debug_session,
+            &info,
+            &model_id,
+            mode,
+            &settings,
+            self.router.clock(),
         );
-        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id) else {
+        debug.emit_initial();
+        if matches!(mode, LiveDecode::Chunked) {
+            // The raw input window of the debug overlay gets its own real-time
+            // VAD on the audio delivery thread, so its on/off colours stay
+            // live while the worker decodes a chunk.
+            if settings.overlay_style == OverlayStyle::Debug {
+                if let Ok(scorer) = create_detector(settings.vad_backend, &self.app_handle) {
+                    self.router.clock().attach_vad(scorer);
+                }
+            }
+            self.router.set_debug(Some(debug.clone()));
+        }
+        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id, debug) else {
             // Nothing to decode live: the recording is transcribed in batch.
             self.router.clear();
             drain_until_finalize(rx);
@@ -922,18 +1016,22 @@ impl TranscriptionManager {
     }
 
     /// Flush the live decode (a stream, or chunks decoded while recording)
-    /// and return what it produced. `recorded_samples` is the length of the
-    /// whole recording: a chunked decode that saw less reports no result.
+    /// and return what it produced. The live audio clock's count of raw
+    /// samples is what the worker must have seen: a chunked decode that saw
+    /// less reports no result.
     ///
     /// `Ok(None)` means no usable live result exists and the caller should
     /// fall back to batch transcription. `Err` means the transcription was
     /// cancelled. There is no timeout here: waiting behind a model load is a
     /// queue position, not a failure (#1841), and the engine bounds the
     /// finalize itself by the audio it still has to decode.
-    fn finalize_live(&self, recorded_samples: usize) -> Result<Option<RunOutcome>> {
+    fn finalize_live(&self) -> Result<Option<RunOutcome>> {
         let Some(route) = self.router.take() else {
             return Ok(None);
         };
+        // `take` closed the route under its lock, so the clock is final: every
+        // raw frame counted here was also sent down the channel ahead of us.
+        let recorded_samples = self.router.clock().samples();
         let (reply_tx, reply_rx) = mpsc::channel();
         let finalize = StreamCmd::Finalize {
             reply: reply_tx,
@@ -986,7 +1084,7 @@ impl TranscriptionManager {
     /// batch run of the whole recording when there is no live result.
     pub fn transcribe_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
         let started = Instant::now();
-        let live = self.finalize_live(samples.len())?;
+        let live = self.finalize_live()?;
         self.complete(started, samples, live)
     }
 
@@ -1455,6 +1553,25 @@ struct StreamPerf {
 }
 
 impl StreamPerf {
+    fn debug_info(&self) -> debug::StreamDebugInfo {
+        let streamed_secs = self.streamed_samples as f64 / 16_000.0;
+        let compute_secs = self.stream_compute_elapsed.as_secs_f64();
+        debug::StreamDebugInfo {
+            feeds: self.feed_count.min(u32::MAX as u64) as u32,
+            updates: self.emit_count.min(u32::MAX as u64) as u32,
+            streamed_secs,
+            compute_secs,
+            realtime_factor: if compute_secs > 0.0 {
+                streamed_secs / compute_secs
+            } else {
+                0.0
+            },
+            revision: self.latest_revision,
+            buffered_ms: self.latest_buffered_ms,
+            audio_committed_ms: self.latest_audio_committed_ms,
+        }
+    }
+
     fn new() -> Self {
         Self {
             feed_count: 0,

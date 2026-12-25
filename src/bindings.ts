@@ -1029,10 +1029,8 @@ async updateRecordingRetentionPeriod(period: string) : Promise<Result<null, stri
 }
 },
 /**
- * Checks if the Mac is a laptop by detecting battery presence
- * 
- * This uses pmset to check for battery information.
- * Returns true if a battery is detected (laptop), false otherwise (desktop)
+ * Stub implementation for non-macOS platforms
+ * Always returns false since laptop detection is macOS-specific
  */
 async isLaptop() : Promise<Result<boolean, string>> {
     try {
@@ -1064,6 +1062,7 @@ async dismissOverlayNotice() : Promise<void> {
 
 
 export const events = __makeEvents__<{
+decodeDebugEvent: DecodeDebugEvent,
 historyUpdatePayload: HistoryUpdatePayload,
 noticesChanged: NoticesChanged,
 recordingStateEvent: RecordingStateEvent,
@@ -1072,6 +1071,7 @@ streamTextEvent: StreamTextEvent,
 transcriptionCompleteEvent: TranscriptionCompleteEvent,
 transcriptionJob: TranscriptionJob
 }>({
+decodeDebugEvent: "decode-debug-event",
 historyUpdatePayload: "history-update-payload",
 noticesChanged: "notices-changed",
 recordingStateEvent: "recording-state-event",
@@ -1211,8 +1211,137 @@ export type ChineseScript =
  * Traditional, in Hong Kong's standard forms.
  */
 "traditional_hk"
+/**
+ * One cut chunk of a live long-form decode.
+ */
+export type ChunkDebugInfo = { 
+/**
+ * 1-based chunk number.
+ */
+index: number; 
+/**
+ * Raw audio time (pauses included).
+ */
+start_secs: number; end_secs: number; 
+/**
+ * Position on the speech-gated timeline (pauses removed): what the top
+ * track and the chunk list show, so they line up with `recorded_secs`.
+ */
+gated_start_secs: number; gated_end_secs: number; 
+/**
+ * "decoding" | "done" | "failed"
+ */
+state: string; elapsed_ms: number | null; realtime_factor: number | null; chars: number | null; error: string | null }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 export type CustomSounds = { start: boolean; stop: boolean }
+/**
+ * A complete snapshot of one recording's live decode. The overlay replaces
+ * its state with each event; `session` changes on every new recording.
+ */
+export type DecodeDebugEvent = { session: number; 
+/**
+ * "waiting" | "stream" | "chunked" | "none"
+ */
+mode: string; 
+/**
+ * Why that decoder was chosen.
+ */
+reason: string; model_id: string; arch: string; variant: string; backend: string; device: string; supports_streaming: boolean; supports_long_form: boolean; long_form_chunking: boolean; vad_backend: string; target_secs: number; max_chunk_secs: number; min_chunk_secs: number; lookahead_secs: number; vad_threshold: number; vad_neg_threshold: number; min_speech_ms: number; min_silence_ms: number; speech_pad_ms: number; 
+/**
+ * Speech recorded so far on the gated (top) timeline: pauses add nothing,
+ * so it only advances while the VAD hears speech.
+ */
+recorded_secs: number; 
+/**
+ * Raw audio received so far, pauses and background noise included.
+ */
+raw_recorded_secs: number; 
+/**
+ * Gated seconds the VAD has scored so far (≈ `recorded_secs`).
+ */
+scored_secs: number; 
+/**
+ * Gated position of the last cut (audio already cut into chunks).
+ */
+cut_secs: number; 
+/**
+ * Gated audio since the last cut (the pending chunk).
+ */
+pending_secs: number; vad_loaded: boolean; vad_failed: boolean; 
+/**
+ * What the VAD makes of the newest scored audio: "speech" | "silence" |
+ * "unknown" (nothing scored yet).
+ */
+vad_state: string; 
+/**
+ * Scored audio the VAD classifies as speech.
+ */
+speech_secs: number; 
+/**
+ * Scored audio the VAD classifies as silence.
+ */
+silence_secs: number; 
+/**
+ * Trailing silence right now (0 while speaking).
+ */
+current_gap_secs: number; 
+/**
+ * Most recent completed pause between two speech segments.
+ */
+last_pause_secs: number; 
+/**
+ * Pauses between speech segments detected so far.
+ */
+pause_count: number; 
+/**
+ * Peak amplitude (0..1) of the speech-gated audio per `bucket_secs`
+ * bucket on the top timeline, oldest first: bucket `i` covers
+ * `[i * bucket_secs, (i + 1) * bucket_secs)`. Only speech frames go in,
+ * so background noise and pauses never show here.
+ */
+waveform: number[]; 
+/**
+ * Seconds of speech each `waveform` bucket covers.
+ */
+bucket_secs: number; 
+/**
+ * Raw input sliding window: peak amplitude (0..1) per VAD frame of the
+ * last `window_secs` seconds, oldest first, newest last. Advances in real
+ * time, silence and background noise included.
+ */
+window_waveform: number[]; 
+/**
+ * Speech probability (0..1) of the same raw frames as `window_waveform`
+ * (parallel array), from the audio clock's own VAD.
+ */
+window_vad: number[]; 
+/**
+ * Seconds per `window_waveform` / `window_vad` element (one VAD frame).
+ */
+window_bucket_secs: number; 
+/**
+ * Width of the raw input window in seconds.
+ */
+window_secs: number; 
+/**
+ * Pending seconds at which a chunk is cut even with no pause at all
+ * (`max_chunk_secs`; live cuts at the first confirmed pause before it).
+ */
+cut_threshold_secs: number; 
+/**
+ * Chunks cut so far, in order.
+ */
+chunks: ChunkDebugInfo[]; 
+/**
+ * Whether chunks decode in parallel. Always false: the single stream
+ * worker decodes one chunk at a time and queues the audio that arrives
+ * meanwhile.
+ */
+parallel: boolean; stream: StreamDebugInfo | null; 
+/**
+ * "recording" | "finalizing" | "done"
+ */
+stage: string; session_elapsed_ms: number }
 export type GpuDeviceOption = { id: string; name: string; total_vram_mb: number }
 export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; post_process_requested: boolean; 
 /**
@@ -1372,10 +1501,11 @@ export type OverlayPosition = "top" | "bottom"
 /**
  * Which recording overlay to display. `Minimal` and `Live` share one base
  * (the pill); `Live` grows into the panel that shows live transcription text.
- * `None` hides the overlay entirely. Decoupled from whether the model runs in
- * streaming mode (that is driven purely by model capability).
+ * `Debug` shows the live decoder's chunking state, thresholds and per-chunk
+ * timings. `None` hides the overlay entirely. Decoupled from whether the model
+ * runs in streaming mode (that is driven purely by model capability).
  */
-export type OverlayStyle = "none" | "minimal" | "live"
+export type OverlayStyle = "none" | "minimal" | "live" | "debug"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
 export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
 export type PermissionAccess = "allowed" | "denied" | "unknown"
@@ -1473,6 +1603,10 @@ export type ShortcutActivation =
 "hold_or_toggle"
 export type ShortcutBinding = { id: string; name: string; description: string; default_binding: string; current_binding: string }
 export type SoundTheme = "marimba" | "pop" | "custom"
+/**
+ * Counters of a streaming (non-chunked) live decode.
+ */
+export type StreamDebugInfo = { feeds: number; updates: number; streamed_secs: number; compute_secs: number; realtime_factor: number; revision: number; buffered_ms: number; audio_committed_ms: number }
 /**
  * Phase of the streaming overlay card, emitted to drive its UI state.
  */

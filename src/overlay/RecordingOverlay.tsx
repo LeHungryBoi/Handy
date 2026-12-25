@@ -4,12 +4,14 @@ import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
 import { commands, events } from "@/bindings";
 import type {
+  DecodeDebugEvent,
   Notice,
   StreamPhase,
   StreamPhaseEvent,
   StreamTextEvent,
   StreamWorkKind,
 } from "@/bindings";
+import DebugOverlay from "./DebugOverlay";
 import { NoticeBadgeIcon } from "@/components/icons/NoticeBadgeIcon";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { noticeDisplay } from "@/lib/notices";
@@ -19,6 +21,7 @@ import { getLanguageDirection } from "@/lib/utils/rtl";
 type OverlayState =
   | "recording"
   | "streaming"
+  | "debug"
   | "transcribing"
   | "processing"
   | "notice"
@@ -80,6 +83,9 @@ const RecordingOverlay: React.FC = () => {
   // while overflowing, so the resting first line stays crisp flush under the pill.
   const [overflowing, setOverflowing] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
+  // Latest live-decode debug snapshot (only emitted while overlay_style is
+  // debug); each event is a complete snapshot, so it replaces the old one.
+  const [debugInfo, setDebugInfo] = useState<DecodeDebugEvent | null>(null);
   const [noticeWidth, setNoticeWidth] = useState<number>();
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
@@ -106,7 +112,11 @@ const RecordingOverlay: React.FC = () => {
         // Reset synchronously before settings I/O. A fast microphone can emit
         // recording-ready while the awaits below are in flight; resetting after
         // them would overwrite that event and leave the overlay stuck arming.
-        if (overlayState === "recording" || overlayState === "streaming") {
+        if (
+          overlayState === "recording" ||
+          overlayState === "streaming" ||
+          overlayState === "debug"
+        ) {
           setCaptureReady(false);
           smoothedLevelsRef.current = Array(16).fill(0);
           setLevels(Array(WAVE_BARS).fill(0));
@@ -146,6 +156,7 @@ const RecordingOverlay: React.FC = () => {
         fadeTimerRef.current = setTimeout(() => {
           setNotice(null);
           setStreamText({ committed: "", tentative: "" });
+          setDebugInfo(null);
         }, OVERLAY_FADE_MS);
       });
 
@@ -174,6 +185,10 @@ const RecordingOverlay: React.FC = () => {
         const payload: StreamPhaseEvent = event.payload;
         setPhase(payload.phase);
         if (payload.kind) setWorkKind(payload.kind);
+      });
+
+      const unlistenDebug = await events.decodeDebugEvent.listen((event) => {
+        setDebugInfo(event.payload);
       });
 
       // The backend ends every `loading_started` with exactly one of completed
@@ -211,6 +226,7 @@ const RecordingOverlay: React.FC = () => {
         unlistenLevel();
         unlistenStream();
         unlistenPhase();
+        unlistenDebug();
         unlistenModel();
         clearTimeout(modelLoadTimerRef.current);
         clearTimeout(fadeTimerRef.current);
@@ -222,7 +238,12 @@ const RecordingOverlay: React.FC = () => {
 
   // Elapsed capture timer starts only once microphone samples are flowing.
   useEffect(() => {
-    if (state !== "streaming" || !isVisible || !captureReady) return;
+    if (
+      (state !== "streaming" && state !== "debug") ||
+      !isVisible ||
+      !captureReady
+    )
+      return;
     const id = setInterval(() => setElapsed((e) => e + 1), 1000);
     return () => clearInterval(id);
   }, [state, isVisible, captureReady]);
@@ -352,6 +373,22 @@ const RecordingOverlay: React.FC = () => {
   const dismissNotice = shownNotice
     ? () => commands.dismissOverlayNotice()
     : undefined;
+
+  // ---- Debug overlay: live-decode chunking panel (overlay_style: debug) ----
+  if (state === "debug") {
+    return (
+      <DebugOverlay
+        debug={debugInfo}
+        levels={levels}
+        captureReady={captureReady}
+        visible={isVisible}
+        position={position}
+        direction={direction}
+        cancelLabel={t("tray.cancel")}
+        onCancel={() => commands.cancelOperation()}
+      />
+    );
+  }
 
   // ---- Live overlay: a pill that sculpts open into a panel ----
   const liveNotice = state === "live_notice" ? shownNotice : null;

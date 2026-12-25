@@ -40,6 +40,7 @@ struct Harness {
     sink: CaptureSink,
     ready: mpsc::Receiver<()>,
     fed: Arc<Mutex<Vec<f32>>>,
+    raw: Arc<Mutex<Vec<f32>>>,
     hangover: Arc<Mutex<Option<usize>>>,
     resets: Arc<Mutex<usize>>,
 }
@@ -56,6 +57,11 @@ fn harness(policy: VadPolicy) -> Harness {
         let fed = Arc::clone(&fed);
         Arc::new(move |frame: &[f32]| fed.lock().unwrap().extend_from_slice(frame))
     };
+    let raw = Arc::new(Mutex::new(Vec::new()));
+    let on_raw_audio: AudioFrameCallback = {
+        let raw = Arc::clone(&raw);
+        Arc::new(move |frame: &[f32]| raw.lock().unwrap().extend_from_slice(frame))
+    };
     let on_levels: LevelCallback = Arc::new(|_| {});
     let (ready_tx, ready) = mpsc::channel();
     let sink = CaptureSink::new(
@@ -63,12 +69,14 @@ fn harness(policy: VadPolicy) -> Harness {
         policy,
         on_levels,
         on_audio,
+        on_raw_audio,
         ready_tx,
     );
     Harness {
         sink,
         ready,
         fed,
+        raw,
         hangover,
         resets,
     }
@@ -156,6 +164,19 @@ fn vad_keeps_speech_frames_only() {
     let expected = [[1.0; FRAME], [2.0; FRAME]].concat();
     assert_eq!(*h.fed.lock().unwrap(), expected);
     assert_eq!(h.sink.finish().samples, expected);
+}
+
+#[test]
+fn raw_callback_gets_every_frame_including_silence() {
+    let mut h = harness(VadPolicy::Offline);
+    h.sink.process_chunk(chunk(&[0.0; FRAME], FRAME));
+    h.sink.process_chunk(chunk(&[0.5; FRAME], FRAME));
+    h.sink.process_chunk(chunk(&[0.0; FRAME], FRAME));
+
+    // Raw frames: silence included, in order, so live chunking can see pauses.
+    assert_eq!(h.raw.lock().unwrap().len(), 3 * FRAME);
+    // VAD-gated frames (recording and streaming models) still drop silence.
+    assert!(h.fed.lock().unwrap().iter().all(|&s| s == 0.5));
 }
 
 #[test]

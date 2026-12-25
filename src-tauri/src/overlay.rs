@@ -55,6 +55,13 @@ const OVERLAY_HEIGHT: f64 = 50.0;
 const OVERLAY_STREAM_WIDTH: f64 = 400.0;
 const OVERLAY_STREAM_HEIGHT: f64 = 120.0;
 
+// Debug overlay: the live-decode debug panel (chunking thresholds, per-chunk
+// state and timings). Sized for the panel's max footprint in
+// RecordingOverlay.css (`.dbg`).
+const OVERLAY_DEBUG_WIDTH: f64 = 620.0;
+const OVERLAY_DEBUG_HEIGHT: f64 = 460.0;
+const DEBUG_STATE: &str = "debug";
+
 const NOTICE_STATE: &str = "notice";
 const LIVE_NOTICE_STATE: &str = "live_notice";
 
@@ -77,7 +84,9 @@ fn notice_state(session_is_live: bool) -> &'static str {
 
 /// Overlay window size (logical) for a given UI state.
 fn overlay_dimensions(state: &str) -> (f64, f64) {
-    if is_live_state(state) {
+    if state == DEBUG_STATE {
+        (OVERLAY_DEBUG_WIDTH, OVERLAY_DEBUG_HEIGHT)
+    } else if is_live_state(state) {
         (OVERLAY_STREAM_WIDTH, OVERLAY_STREAM_HEIGHT)
     } else {
         (OVERLAY_WIDTH, OVERLAY_HEIGHT)
@@ -310,6 +319,9 @@ fn current_overlay_logical_size(window: &tauri::webview::WebviewWindow) -> Optio
 
 #[cfg(target_os = "windows")]
 static WINDOWS_OVERLAY_IS_STREAMING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+static WINDOWS_OVERLAY_IS_DEBUG: AtomicBool = AtomicBool::new(false);
 
 /// Windows accessibility text size (Settings > Accessibility > Text size), a
 /// separate axis from display scaling that WebView2 applies as a document zoom.
@@ -579,6 +591,8 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
                 overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
             #[cfg(target_os = "windows")]
             WINDOWS_OVERLAY_IS_STREAMING.store(is_live_state(state), Ordering::Relaxed);
+            #[cfg(target_os = "windows")]
+            WINDOWS_OVERLAY_IS_DEBUG.store(state == DEBUG_STATE, Ordering::Relaxed);
             let size_elapsed = size_started.elapsed();
 
             let pos_started = std::time::Instant::now();
@@ -670,6 +684,12 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "processing");
 }
 
+/// Shows the large debug overlay that displays the live decoder's chunking
+/// state, thresholds and per-chunk timings
+pub fn show_debug_overlay(app_handle: &AppHandle) {
+    show_overlay_state(app_handle, DEBUG_STATE);
+}
+
 /// Shows `notice` in place of the session's overlay and fades it after
 /// [`NOTICE_HOLD`] unless something newer has shown. With the overlay off, it
 /// still hides the session's overlay in case the setting changed mid-session.
@@ -733,7 +753,9 @@ fn update_overlay_position_on_main(app_handle: &AppHandle) {
 
         #[cfg(target_os = "windows")]
         {
-            let state = if WINDOWS_OVERLAY_IS_STREAMING.load(Ordering::Relaxed) {
+            let state = if WINDOWS_OVERLAY_IS_DEBUG.load(Ordering::Relaxed) {
+                DEBUG_STATE
+            } else if WINDOWS_OVERLAY_IS_STREAMING.load(Ordering::Relaxed) {
                 "streaming"
             } else {
                 "recording"

@@ -61,6 +61,19 @@ pub struct CliArgs {
     #[arg(long, value_name = "N")]
     pub repeat: Option<usize>,
 
+    /// Benchmark the live chunked decoder on --transcribe-file's WAV instead
+    /// of transcribing it in batch: the clip is fed frame by frame as fast as
+    /// the decoder consumes it (no real-time pacing), and each chunk's cut
+    /// and decode time plus the simulated delay after you stop talking are
+    /// reported.
+    #[arg(long)]
+    pub bench_live: bool,
+
+    /// Override the live chunking profile for --bench-live, as
+    /// TARGET,MAX,MIN seconds (default: the built-in live profile).
+    #[arg(long, value_name = "TARGET,MAX,MIN")]
+    pub chunk_secs: Option<String>,
+
     /// Emit --transcribe-file results as JSON.
     #[arg(long)]
     pub json: bool,

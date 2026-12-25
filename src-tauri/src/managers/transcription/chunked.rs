@@ -6,8 +6,9 @@ use std::time::Instant;
 use log::info;
 use transcribe_cpp::Transcript;
 
+use super::debug::DebugReporter;
 use super::{RunSetup, TranscriptionManager};
-use crate::audio_toolkit::chunking::Chunker;
+use crate::audio_toolkit::chunking::{ChunkProfile, Chunker};
 use crate::engine_supervisor::{CancelMark, EngineError, LoadedInfo};
 use crate::language_detection::Plan;
 use crate::managers::audio::create_detector;
@@ -51,6 +52,12 @@ pub(super) struct ChunkedDecode<'a> {
     model_id: String,
     chunker: Chunker,
     transcripts: Vec<Transcript>,
+    /// Samples in the chunks handled so far (start offset of the next chunk).
+    decoded_samples: usize,
+    /// Chunks handled so far (successful or failed), for debug numbering.
+    chunks_handled: u32,
+    /// Publishes chunk state to the debug overlay; `None` for a batch clip.
+    debug: Option<DebugReporter>,
     /// The first run that failed or was cancelled; nothing more is decoded
     /// after it.
     failure: Option<EngineError>,
@@ -63,6 +70,8 @@ impl<'a> ChunkedDecode<'a> {
         setup: ChunkSetup,
         model_id: &str,
         backend: VadBackend,
+        profile: ChunkProfile,
+        debug: Option<DebugReporter>,
     ) -> Self {
         // The VAD is only loaded if the audio turns out long enough to cut.
         let app_handle = tm.app_handle.clone();
@@ -71,8 +80,14 @@ impl<'a> ChunkedDecode<'a> {
             mark,
             setup,
             model_id: model_id.to_string(),
-            chunker: Chunker::new(Box::new(move || create_detector(backend, &app_handle))),
+            chunker: Chunker::with_profile(
+                Box::new(move || create_detector(backend, &app_handle)),
+                profile,
+            ),
             transcripts: Vec::new(),
+            decoded_samples: 0,
+            chunks_handled: 0,
+            debug,
             failure: None,
         }
     }
@@ -86,7 +101,15 @@ impl<'a> ChunkedDecode<'a> {
         model_id: &str,
         backend: VadBackend,
     ) -> Result<(Vec<Transcript>, RunSetup), EngineError> {
-        let mut decode = Self::new(tm, mark, setup, model_id, backend);
+        let mut decode = Self::new(
+            tm,
+            mark,
+            setup,
+            model_id,
+            backend,
+            ChunkProfile::BATCH,
+            None,
+        );
         decode.push(audio);
         decode.finish()
     }
@@ -113,6 +136,9 @@ impl<'a> ChunkedDecode<'a> {
             return;
         }
         let chunks = self.chunker.push(pcm);
+        if let Some(debug) = &self.debug {
+            debug.tick(&self.chunker, "recording", false);
+        }
         self.decode(chunks);
     }
 
@@ -121,7 +147,13 @@ impl<'a> ChunkedDecode<'a> {
     pub(super) fn finish(mut self) -> Result<(Vec<Transcript>, RunSetup), EngineError> {
         if self.failure.is_none() {
             let chunks = self.chunker.finish();
+            if let Some(debug) = &self.debug {
+                debug.tick(&self.chunker, "finalizing", true);
+            }
             self.decode(chunks);
+        }
+        if let Some(debug) = &self.debug {
+            debug.tick(&self.chunker, "done", true);
         }
         if let Some(failure) = self.failure {
             return Err(failure);
@@ -146,6 +178,15 @@ impl<'a> ChunkedDecode<'a> {
             if self.failure.is_some() {
                 return;
             }
+            // Chunks decode one at a time on this worker: while one runs, the
+            // audio frames arriving behind it queue on the stream channel.
+            let start = self.decoded_samples;
+            let end = start + chunk.len();
+            self.chunks_handled += 1;
+            let index = self.chunks_handled;
+            if let Some(debug) = &self.debug {
+                debug.chunk_started(index, start as f64 / 16_000.0, end as f64 / 16_000.0);
+            }
             // The first chunk picks the language for every chunk.
             let run_options = self.setup.resolve(self.tm, &chunk).run_options.clone();
             let audio_secs = chunk.len() as f64 / 16_000.0;
@@ -155,11 +196,17 @@ impl<'a> ChunkedDecode<'a> {
                 .run_batch(self.mark, chunk, &run_options, &self.model_id)
             {
                 Ok(transcript) => {
+                    let chars = transcript.text.chars().count();
                     self.transcripts.push(transcript);
+                    self.decoded_samples = end;
+                    let elapsed = started.elapsed();
+                    if let Some(debug) = &self.debug {
+                        debug.chunk_done(index, elapsed, audio_secs, chars);
+                    }
                     // Real-time factor: audio seconds decoded per second of
                     // wall clock. Floored so a near-instant decode reports a
                     // large factor instead of infinity.
-                    let elapsed_secs = started.elapsed().as_secs_f64().max(1e-6);
+                    let elapsed_secs = elapsed.as_secs_f64().max(1e-6);
                     info!(
                         "Decoded long-form chunk {} ({:.1}s of audio) in {:.2}s ({:.0}x real time)",
                         self.transcripts.len(),
@@ -170,6 +217,9 @@ impl<'a> ChunkedDecode<'a> {
                 }
                 Err(e) => {
                     info!("Chunk decoding stopped: {}", e);
+                    if let Some(debug) = &self.debug {
+                        debug.chunk_failed(index, &e.to_string());
+                    }
                     self.failure = Some(e);
                 }
             }

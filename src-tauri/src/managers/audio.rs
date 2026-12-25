@@ -591,6 +591,9 @@ pub struct AudioRecordingManager {
     /// VAD-passed frames for live streaming, via a shared `StreamRouter`
     /// (captured directly, not via Tauri state — see its docs).
     on_audio: AudioFrameCallback,
+    /// Raw frames (silence included) for live chunked decoding, via the same
+    /// router: the chunker's own VAD needs the pauses.
+    on_raw_audio: AudioFrameCallback,
     is_open: Arc<Mutex<bool>>,
     is_recording: Arc<Mutex<bool>>,
     mute_state: Arc<Mutex<MuteState>>,
@@ -635,7 +638,11 @@ impl AudioRecordingManager {
             let app_handle = app.clone();
             Arc::new(move |levels| utils::emit_levels(&app_handle, &levels))
         };
-        let on_audio: AudioFrameCallback = Arc::new(move |frame| stream_router.feed(frame));
+        let on_audio: AudioFrameCallback = {
+            let router = Arc::clone(&stream_router);
+            Arc::new(move |frame| router.feed_gated(frame))
+        };
+        let on_raw_audio: AudioFrameCallback = Arc::new(move |frame| stream_router.feed_raw(frame));
 
         let manager = Self {
             state: Arc::new(Mutex::new(RecordingState::Idle)),
@@ -648,6 +655,7 @@ impl AudioRecordingManager {
             airpods_mode: Arc::new(AtomicBool::new(settings.airpods_mode)),
             on_levels,
             on_audio,
+            on_raw_audio,
             is_open: Arc::new(Mutex::new(false)),
             is_recording: Arc::new(Mutex::new(false)),
             mute_state: Arc::new(Mutex::new(MuteState::default())),
@@ -1169,6 +1177,7 @@ impl AudioRecordingManager {
                 vad_policy,
                 Arc::clone(&self.on_levels),
                 Arc::clone(&self.on_audio),
+                Arc::clone(&self.on_raw_audio),
                 ready_tx,
             );
 

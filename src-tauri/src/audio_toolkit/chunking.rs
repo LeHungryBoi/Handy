@@ -20,14 +20,56 @@ use super::vad::SpeechScorer;
 
 const RATE: usize = constants::WHISPER_SAMPLE_RATE as usize;
 
-const TARGET_SECONDS: f64 = 30.0;
-/// Audio up to this many samples is decoded in one piece; longer audio is cut.
-const MAX_CHUNK_SAMPLES: usize = 40 * RATE;
-const MIN_CHUNK_SAMPLES: usize = 5 * RATE;
-/// Live, a cut is only final once this much audio past its window is scored:
-/// then no cut it allows can leave a short rest, so live cuts match the plan
-/// for the whole clip.
-const LOOKAHEAD_SAMPLES: usize = MIN_CHUNK_SAMPLES;
+/// Where chunks are cut: the cut planner's durations, in samples of 16 kHz
+/// audio. The algorithm is shared; live and batch only differ in these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkProfile {
+    /// Preferred chunk length: pauses near it score best.
+    pub target: usize,
+    /// No chunk is longer than this unless the audio runs out first.
+    pub max_chunk: usize,
+    /// No chunk is cut shorter than this (unless the audio runs out).
+    pub min_chunk: usize,
+    /// Cut at the first confirmed pause once the chunk reaches `target` (or
+    /// earlier for a pause of `EAGER_PAUSE_SAMPLES`, or at `max_chunk` with no
+    /// pause at all), scoring every frame as it arrives, instead of planning
+    /// cuts over a whole window. Live only: a cut must not wait for audio
+    /// that has not been spoken yet.
+    pub eager: bool,
+}
+
+impl ChunkProfile {
+    /// Batch: long chunks, the most context per run for a whole clip decoded
+    /// in one go.
+    pub const BATCH: Self = Self {
+        target: 30 * RATE,
+        max_chunk: 40 * RATE,
+        min_chunk: 5 * RATE,
+        eager: false,
+    };
+    /// Live: cut at the first decent pause after `min_chunk`, so each chunk
+    /// decodes while the user is still speaking (or still paused) and little
+    /// is left to decode when they stop. Aggressive on purpose: on the 152 s
+    /// benchmark clip this brings the post-release wait from 6.8 s (batch
+    /// profile) to under 2 s.
+    pub const LIVE: Self = Self {
+        target: 4 * RATE,
+        max_chunk: 7 * RATE,
+        min_chunk: RATE * 3 / 2,
+        eager: true,
+    };
+
+    /// A live (eager) profile from user-facing seconds.
+    pub fn from_secs(target: f64, max_chunk: f64, min_chunk: f64) -> Self {
+        let to_samples = |secs: f64| (secs * RATE as f64).round() as usize;
+        Self {
+            target: to_samples(target),
+            max_chunk: to_samples(max_chunk),
+            min_chunk: to_samples(min_chunk),
+            eager: true,
+        }
+    }
+}
 
 // Silero's `get_speech_timestamps` defaults, as `VadSession::run` applies them.
 const THRESHOLD: f32 = 0.5;
@@ -35,11 +77,46 @@ const NEG_THRESHOLD: f32 = THRESHOLD - 0.15;
 const MIN_SPEECH_SAMPLES: usize = 250 * RATE / 1000;
 const MIN_SILENCE_SAMPLES: usize = 100 * RATE / 1000;
 const SPEECH_PAD_SAMPLES: usize = 30 * RATE / 1000;
+/// Live eager cuts: a pause at least this long cuts a chunk early, before it
+/// reaches the profile's target length.
+const EAGER_PAUSE_SAMPLES: usize = 300 * RATE / 1000;
+
+/// Chunking thresholds in user-facing units, for the debug overlay.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkThresholds {
+    pub target_secs: f64,
+    pub max_chunk_secs: f64,
+    pub min_chunk_secs: f64,
+    /// Audio past a cut's window that must be scored before the cut is final
+    /// (always the minimum chunk length).
+    pub lookahead_secs: f64,
+    pub vad_threshold: f32,
+    pub vad_neg_threshold: f32,
+    pub min_speech_ms: f64,
+    pub min_silence_ms: f64,
+    pub speech_pad_ms: f64,
+}
+
+/// The thresholds [`Chunker`] cuts with for `profile`, so the debug overlay
+/// shows the real values instead of a copy that can drift.
+pub fn thresholds(profile: ChunkProfile) -> ChunkThresholds {
+    ChunkThresholds {
+        target_secs: profile.target as f64 / RATE as f64,
+        max_chunk_secs: profile.max_chunk as f64 / RATE as f64,
+        min_chunk_secs: profile.min_chunk as f64 / RATE as f64,
+        lookahead_secs: profile.min_chunk as f64 / RATE as f64,
+        vad_threshold: THRESHOLD,
+        vad_neg_threshold: NEG_THRESHOLD,
+        min_speech_ms: MIN_SPEECH_SAMPLES as f64 * 1000.0 / RATE as f64,
+        min_silence_ms: MIN_SILENCE_SAMPLES as f64 * 1000.0 / RATE as f64,
+        speech_pad_ms: SPEECH_PAD_SAMPLES as f64 * 1000.0 / RATE as f64,
+    }
+}
 
 /// Speech segments, in samples, from per-frame speech probabilities: Silero's
 /// `get_speech_timestamps` without a maximum speech length. `samples` is the
 /// length of the audio the probabilities score.
-fn speech_segments(probs: &[f32], frame_samples: usize, samples: usize) -> Vec<Range<usize>> {
+pub fn speech_segments(probs: &[f32], frame_samples: usize, samples: usize) -> Vec<Range<usize>> {
     let mut segments: Vec<Range<usize>> = Vec::new();
     let mut triggered = false;
     let mut start = 0;
@@ -117,35 +194,43 @@ fn cut_candidates(segments: &[Range<usize>], samples: usize) -> Vec<CutCandidate
     candidates
 }
 
-/// Greedy, left to right from `from`: each cut is the best-scoring pause
-/// 5-40 s after the previous one, preferring long pauses near 30 s and ones
-/// that leave at least 5 s after them. With no pause, it is a hard cut at 40 s,
-/// or halfway when that would leave under 5 s. Audio of 40 s or less is never
-/// cut. `candidates` must be in order.
-fn plan_cuts(candidates: &[CutCandidate], samples: usize, from: usize) -> Vec<usize> {
+/// Greedy, left to right from `from`: each cut is the best-scoring pause in
+/// `profile.min_chunk..=profile.max_chunk` after the previous one, preferring
+/// long pauses near `profile.target` and ones that leave at least
+/// `profile.min_chunk` after them. With no pause, it is a hard cut at
+/// `profile.max_chunk`, or halfway when that would leave under `min_chunk`.
+/// Audio of `max_chunk` or less is never cut. `candidates` must be in order.
+fn plan_cuts(
+    candidates: &[CutCandidate],
+    samples: usize,
+    from: usize,
+    profile: ChunkProfile,
+) -> Vec<usize> {
+    let target_seconds = profile.target as f64 / RATE as f64;
     let mut cuts = Vec::new();
     let mut start = from;
     // Each window starts after the last, so earlier candidates never return.
     let mut first = 0;
-    while samples - start > MAX_CHUNK_SAMPLES {
-        while first < candidates.len() && candidates[first].cut < start + MIN_CHUNK_SAMPLES {
+    while samples - start > profile.max_chunk {
+        while first < candidates.len() && candidates[first].cut < start + profile.min_chunk {
             first += 1;
         }
-        // A pause that leaves under 5 s is only used when no other pause will do.
+        // A pause that leaves under `min_chunk` is only used when no other
+        // pause will do.
         let mut best: Option<(usize, f64)> = None;
         let mut fallback: Option<(usize, f64)> = None;
         for candidate in candidates[first..]
             .iter()
-            .take_while(|candidate| candidate.cut <= start + MAX_CHUNK_SAMPLES)
+            .take_while(|candidate| candidate.cut <= start + profile.max_chunk)
         {
             let position = (candidate.cut - start) as f64 / RATE as f64;
-            let off_target = if position > TARGET_SECONDS {
-                0.1 * (position - TARGET_SECONDS)
+            let off_target = if position > target_seconds {
+                0.1 * (position - target_seconds)
             } else {
-                0.05 * (TARGET_SECONDS - position)
+                0.05 * (target_seconds - position)
             };
             let score = candidate.gap_seconds.min(1.0) - off_target;
-            if samples - candidate.cut >= MIN_CHUNK_SAMPLES
+            if samples - candidate.cut >= profile.min_chunk
                 && best.is_none_or(|(_, best)| score > best)
             {
                 best = Some((candidate.cut, score));
@@ -154,10 +239,10 @@ fn plan_cuts(candidates: &[CutCandidate], samples: usize, from: usize) -> Vec<us
                 fallback = Some((candidate.cut, score));
             }
         }
-        let hard_cut = if samples - start < MAX_CHUNK_SAMPLES + MIN_CHUNK_SAMPLES {
+        let hard_cut = if samples - start < profile.max_chunk + profile.min_chunk {
             start + (samples - start) / 2
         } else {
-            start + MAX_CHUNK_SAMPLES
+            start + profile.max_chunk
         };
         start = best.or(fallback).map_or(hard_cut, |(cut, _)| cut);
         cuts.push(start);
@@ -170,14 +255,17 @@ pub type MakeScorer = Box<dyn Fn() -> Result<Box<dyn SpeechScorer>> + Send>;
 
 /// Cuts audio into chunks at pauses as it arrives, and hands each back once
 /// its cut is certain, so it can be decoded while the user is still
-/// speaking. Pushed all at once, a clip is cut exactly as it is live: the
-/// same scores and the same plan.
+/// speaking. With the same [`ChunkProfile`], a clip pushed all at once is cut
+/// exactly as it is live: the same scores and the same plan. Live decoding
+/// uses [`ChunkProfile::LIVE`] (short chunks at the first pause); batch
+/// decoding uses [`ChunkProfile::BATCH`].
 ///
 /// If the audio can't be scored (the VAD fails to load or to run), nothing
 /// more is cut and the rest is one chunk: chunking only places cuts, so the
 /// audio is still decoded, as it would be without chunking.
 pub struct Chunker {
     make_scorer: MakeScorer,
+    profile: ChunkProfile,
     /// Made the first time audio has to be scored, so a clip short enough to
     /// be one chunk never loads a VAD.
     scorer: Option<Box<dyn SpeechScorer>>,
@@ -191,30 +279,87 @@ pub struct Chunker {
     /// only scored once a cut has to be planned, so a clip short enough to
     /// be one chunk is never scored.
     probs: Vec<f32>,
+    /// Peak amplitude of each scored frame, parallel to `probs`: what the
+    /// debug overlay draws as the speech-only waveform.
+    frame_peaks: Vec<f32>,
     start: usize,
     len: usize,
 }
 
 impl Chunker {
-    /// `make_scorer` must make a fresh scorer: scores carry on from what it
-    /// saw before.
+    /// Cuts with the batch profile. `make_scorer` must make a fresh scorer:
+    /// scores carry on from what it saw before.
     pub fn new(make_scorer: MakeScorer) -> Self {
+        Self::with_profile(make_scorer, ChunkProfile::BATCH)
+    }
+
+    /// Cuts with `profile`'s durations.
+    pub fn with_profile(make_scorer: MakeScorer, profile: ChunkProfile) -> Self {
         Self {
             make_scorer,
+            profile,
             scorer: None,
             frame_samples: 0,
             uncut: false,
             pending: Vec::new(),
             probs: Vec::new(),
+            frame_peaks: Vec::new(),
             start: 0,
             len: 0,
         }
+    }
+
+    /// The profile cuts are planned with.
+    pub fn profile(&self) -> ChunkProfile {
+        self.profile
     }
 
     /// Samples pushed so far, chunked or not. A caller checks this against
     /// the whole recording before trusting the chunks.
     pub fn samples(&self) -> usize {
         self.len
+    }
+
+    /// Samples already cut into chunks.
+    pub fn cut_samples(&self) -> usize {
+        self.start
+    }
+
+    /// Samples since the last cut (the pending chunk).
+    pub fn pending_samples(&self) -> usize {
+        self.len - self.start
+    }
+
+    /// Samples the VAD has scored so far.
+    pub fn scored_samples(&self) -> usize {
+        self.probs.len() * self.frame_samples
+    }
+
+    /// One speech probability per scored VAD frame, from the start of the
+    /// audio. Empty until the VAD loads.
+    pub fn probs(&self) -> &[f32] {
+        &self.probs
+    }
+
+    /// Peak amplitude of each scored VAD frame, parallel to [`probs`](Self::probs).
+    pub fn frame_peaks(&self) -> &[f32] {
+        &self.frame_peaks
+    }
+
+    /// Samples per VAD frame; 0 until the VAD loads.
+    pub fn frame_samples(&self) -> usize {
+        self.frame_samples
+    }
+
+    /// Whether the VAD has been loaded (it is only made once audio passes
+    /// `max_chunk + min_chunk`).
+    pub fn vad_loaded(&self) -> bool {
+        self.scorer.is_some()
+    }
+
+    /// Whether VAD scoring failed; the rest is decoded as one piece.
+    pub fn vad_failed(&self) -> bool {
+        self.uncut
     }
 
     /// Adds audio. Returns the chunks whose cuts this made certain, in order.
@@ -227,7 +372,14 @@ impl Chunker {
         } else {
             self.pending.extend_from_slice(&pcm);
         }
-        if self.uncut || self.len - self.start <= MAX_CHUNK_SAMPLES + LOOKAHEAD_SAMPLES {
+        if self.uncut {
+            return Vec::new();
+        }
+        if self.profile.eager {
+            return self.push_eager();
+        }
+        let commit = self.profile.max_chunk + self.profile.min_chunk;
+        if self.len - self.start <= commit {
             return Vec::new();
         }
         // Plan over whole frames only; a partial one waits for the rest.
@@ -246,10 +398,15 @@ impl Chunker {
         }
         // One plan, committed while each cut's whole window plus the lookahead
         // is scored.
-        let cuts = plan_cuts(&cut_candidates(&segments, scored), scored, self.start);
+        let cuts = plan_cuts(
+            &cut_candidates(&segments, scored),
+            scored,
+            self.start,
+            self.profile,
+        );
         let mut chunks = Vec::new();
         for cut in cuts {
-            if scored - self.start <= MAX_CHUNK_SAMPLES + LOOKAHEAD_SAMPLES {
+            if scored - self.start <= commit {
                 break;
             }
             chunks.push(self.take_until(cut));
@@ -257,16 +414,77 @@ impl Chunker {
         chunks
     }
 
+    /// Live cuts: score every frame as it arrives, so the VAD view and the
+    /// pause tracking are real-time, and cut at the first confirmed pause once
+    /// the pending chunk is long enough (`target`, or `EAGER_PAUSE_SAMPLES`
+    /// earlier), or at `max_chunk` when no pause comes. A pause is cut as soon
+    /// as the VAD confirms it, so the chunk decodes while the user is still
+    /// quiet instead of waiting for speech to resume.
+    fn push_eager(&mut self) -> Vec<Vec<f32>> {
+        let mut chunks = Vec::new();
+        loop {
+            // Score over whole frames only; a partial one waits for the rest.
+            let scored = match self.score(false) {
+                Ok(scored) => scored,
+                Err(e) => {
+                    self.stop_cutting(e);
+                    return chunks;
+                }
+            };
+            if scored <= self.start {
+                return chunks;
+            }
+            let pending = scored - self.start;
+            let min = self.profile.min_chunk;
+            let max = self.profile.max_chunk;
+            // The trailing pause: audio since the last speech segment ended.
+            // `speech_segments` only closes a segment after a confirmed pause,
+            // so this is 0 while the user is speaking or before it is confirmed.
+            let speech_end = speech_segments(&self.probs, self.frame_samples, scored)
+                .last()
+                .map_or(0, |segment| segment.end);
+            let gap = scored - speech_end;
+            let pause_cut = (gap > 0
+                && pending >= min
+                && (pending >= self.profile.target || gap >= EAGER_PAUSE_SAMPLES))
+                .then(|| (speech_end + gap / 2).max(self.start + min).min(scored));
+            let cut = match pause_cut {
+                Some(cut) => cut,
+                None if pending >= max => self.start + max,
+                None => return chunks,
+            };
+            chunks.push(self.take_until(cut));
+        }
+    }
+
     /// Cuts what is left and returns the remaining chunks, in order. Nothing
     /// more is pushed after.
     pub fn finish(&mut self) -> Vec<Vec<f32>> {
+        if self.profile.eager {
+            // Score the zero-padded tail so the VAD view covers the whole clip;
+            // what is left decodes as one last chunk.
+            if !self.uncut && self.len > self.start {
+                if let Err(e) = self.score(true) {
+                    self.stop_cutting(e);
+                }
+            }
+            return if self.len > self.start {
+                vec![self.take_until(self.len)]
+            } else {
+                Vec::new()
+            };
+        }
         let mut chunks = Vec::new();
-        if !self.uncut && self.len - self.start > MAX_CHUNK_SAMPLES {
+        if !self.uncut && self.len - self.start > self.profile.max_chunk {
             match self.score(true) {
                 Ok(_) => {
                     let segments = speech_segments(&self.probs, self.frame_samples, self.len);
-                    let cuts =
-                        plan_cuts(&cut_candidates(&segments, self.len), self.len, self.start);
+                    let cuts = plan_cuts(
+                        &cut_candidates(&segments, self.len),
+                        self.len,
+                        self.start,
+                        self.profile,
+                    );
                     for cut in cuts {
                         chunks.push(self.take_until(cut));
                     }
@@ -300,13 +518,24 @@ impl Chunker {
         let from = scored - self.start;
         let whole = (self.len - scored) / frame * frame;
         if whole > 0 {
-            self.probs
-                .extend(scorer.score(&self.pending[from..from + whole])?);
+            let audio = &self.pending[from..from + whole];
+            self.probs.extend(scorer.score(audio)?);
+            self.frame_peaks.extend(
+                audio
+                    .chunks(frame)
+                    .map(|f| f.iter().fold(0.0f32, |max, &s| max.max(s.abs()))),
+            );
         }
         if pad_last && self.len > scored + whole {
             let mut tail = self.pending[from + whole..].to_vec();
+            let real = tail.len();
             tail.resize(frame, 0.0);
             self.probs.extend(scorer.score(&tail)?);
+            self.frame_peaks.push(
+                tail[..real]
+                    .iter()
+                    .fold(0.0f32, |max, &s| max.max(s.abs())),
+            );
             return Ok(self.len);
         }
         Ok(scored + whole)
@@ -400,10 +629,15 @@ mod tests {
     fn plan(seconds: f64, pauses: &[(f64, f64)]) -> Vec<f64> {
         let samples = s(seconds);
         let segments = speech_segments(&probs_with_pauses(seconds, pauses), FRAME, samples);
-        plan_cuts(&cut_candidates(&segments, samples), samples, 0)
-            .into_iter()
-            .map(|cut| (cut as f64 / RATE as f64 * 10.0).round() / 10.0)
-            .collect()
+        plan_cuts(
+            &cut_candidates(&segments, samples),
+            samples,
+            0,
+            ChunkProfile::BATCH,
+        )
+        .into_iter()
+        .map(|cut| (cut as f64 / RATE as f64 * 10.0).round() / 10.0)
+        .collect()
     }
 
     fn lengths(chunks: &[Vec<f32>]) -> Vec<usize> {
@@ -569,6 +803,57 @@ mod tests {
             counts.scored.load(Ordering::Relaxed),
             pcm.len().div_ceil(FRAME)
         );
+    }
+
+    #[test]
+    fn live_profile_cuts_at_every_pause_and_decodes_while_recording() {
+        // Speech with half-second pauses every 6 s.
+        let pauses: Vec<(f64, f64)> = (1..=6)
+            .map(|k| (k as f64 * 6.0 - 0.5, k as f64 * 6.0))
+            .collect();
+        let pcm = clip(&probs_with_pauses(40.0, &pauses));
+        let counts = Counts::default();
+        let make = {
+            let counts = counts.clone();
+            move || {
+                counts.made.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(ScriptedScorer {
+                    scored: Arc::clone(&counts.scored),
+                    calls: 0,
+                    fail_on: None,
+                }) as Box<dyn SpeechScorer>)
+            }
+        };
+        let mut chunker = Chunker::with_profile(Box::new(make), ChunkProfile::LIVE);
+        let mut live = Vec::new();
+        let mut first_cut_at = None;
+        for piece in pcm.chunks(FRAME) {
+            let out = chunker.push(piece);
+            if !out.is_empty() && first_cut_at.is_none() {
+                first_cut_at = Some(chunker.samples() as f64 / RATE as f64);
+            }
+            live.extend(out);
+        }
+        // The first chunk is handed over as soon as the first pause is
+        // confirmed (a little after 5.5 s), long before the 40 s clip ends,
+        // and the rest follow during recording — no need to wait for speech
+        // to resume.
+        let first_cut_at = first_cut_at.expect("a cut while recording");
+        assert!(
+            (5.5..=6.0).contains(&first_cut_at),
+            "first cut at {first_cut_at}s"
+        );
+        let before_end = live.len();
+        assert!(before_end >= 5, "only {before_end} chunks before the end");
+        live.extend(chunker.finish());
+        let secs: Vec<f64> = lengths(&live)
+            .iter()
+            .map(|&n| n as f64 / RATE as f64)
+            .collect();
+        // Every chunk stays within the live profile's max (7 s), and the cuts
+        // land in the pauses (each chunk ends just after 5.5, 11.5, ...).
+        assert!(secs.iter().all(|&s| s <= 7.05), "{secs:?}");
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
     }
 
     #[test]
