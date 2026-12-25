@@ -1026,7 +1026,12 @@ impl TranscriptionManager {
         // overlay gets its own real-time VAD on the audio delivery thread, so
         // its on/off colours stay live while the worker decodes a chunk.
         let raw = matches!(mode, LiveDecode::Chunked);
-        let window_vad = if raw && settings.overlay_style == OverlayStyle::Debug {
+        let window_vad = if raw
+            && matches!(
+                settings.overlay_style,
+                OverlayStyle::Debug | OverlayStyle::DebugMinimal
+            )
+        {
             create_detector(settings.vad_backend, &self.app_handle).ok()
         } else {
             None

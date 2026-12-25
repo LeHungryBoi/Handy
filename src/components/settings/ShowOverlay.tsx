@@ -32,6 +32,10 @@ export const ShowOverlay: React.FC<ShowOverlayProps> = React.memo(
         value: "debug",
         label: t("settings.advanced.overlay.style.options.debug"),
       },
+      {
+        value: "debug_minimal",
+        label: t("settings.advanced.overlay.style.options.debug_minimal"),
+      },
     ];
 
     const positionOptions = [

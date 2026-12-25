@@ -763,6 +763,7 @@ pub fn change_overlay_style_setting(app: AppHandle, style: String) -> Result<(),
         "minimal" => OverlayStyle::Minimal,
         "live" => OverlayStyle::Live,
         "debug" => OverlayStyle::Debug,
+        "debug_minimal" => OverlayStyle::DebugMinimal,
         other => {
             warn!("Invalid overlay style '{}', defaulting to minimal", other);
             OverlayStyle::Minimal

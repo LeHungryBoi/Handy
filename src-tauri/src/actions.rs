@@ -13,7 +13,7 @@ use crate::settings::{get_settings, AppSettings, OverlayStyle, APPLE_INTELLIGENC
 use crate::shortcut;
 use crate::tray::{set_tray_state, TrayIconState};
 use crate::utils::{
-    self, show_debug_overlay, show_processing_overlay, show_recording_overlay,
+    self, show_debug_panel, show_processing_overlay, show_recording_overlay,
     show_transcribing_overlay,
 };
 use crate::TranscriptionCoordinator;
@@ -604,7 +604,8 @@ impl ShortcutAction for TranscribeAction {
         match settings.overlay_style {
             OverlayStyle::Live if model_supports_streaming => utils::show_streaming_overlay(app),
             OverlayStyle::Live | OverlayStyle::Minimal => show_recording_overlay(app),
-            OverlayStyle::Debug => show_debug_overlay(app),
+            OverlayStyle::Debug => show_debug_panel(app, false),
+            OverlayStyle::DebugMinimal => show_debug_panel(app, true),
             OverlayStyle::None => {} // show_overlay_state no-ops on None anyway
         }
         // Everything above runs before capture can begin, so each span here is
@@ -725,9 +726,12 @@ impl ShortcutAction for TranscribeAction {
         // Capture this before finalizing the stream so every later working state
         // targets the same overlay that was shown for this transcription.
         let use_streaming_overlay = should_use_streaming_overlay(style, tm.is_streaming());
-        if style == OverlayStyle::Debug {
+        if matches!(
+            style,
+            OverlayStyle::Debug | OverlayStyle::DebugMinimal
+        ) {
             // Keep the debug panel up while the last chunk finalizes.
-            show_debug_overlay(app);
+            show_debug_panel(app, style == OverlayStyle::DebugMinimal);
         } else if use_streaming_overlay {
             tm.emit_stream_working(StreamWorkKind::Transcribing);
         } else {
@@ -837,8 +841,14 @@ impl ShortcutAction for TranscribeAction {
                             );
 
                             if post_process {
-                                if style == OverlayStyle::Debug {
-                                    show_debug_overlay(&ah);
+                                if matches!(
+                                    style,
+                                    OverlayStyle::Debug | OverlayStyle::DebugMinimal
+                                ) {
+                                    show_debug_panel(
+                                        &ah,
+                                        style == OverlayStyle::DebugMinimal,
+                                    );
                                 } else if use_streaming_overlay {
                                     tm.emit_stream_working(StreamWorkKind::Polishing);
                                 } else {

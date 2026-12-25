@@ -145,6 +145,7 @@ pub enum OverlayStyle {
     Minimal,
     Live,
     Debug,
+    DebugMinimal,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]

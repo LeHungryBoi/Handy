@@ -10,6 +10,8 @@ interface DebugOverlayProps {
   direction: "ltr" | "rtl";
   cancelLabel: string;
   onCancel: () => void;
+  /** `minimal` keeps only the two timelines + decode bars; default `detailed`. */
+  variant?: "detailed" | "minimal";
 }
 
 const fmtSecs = (s: number) => `${s.toFixed(1)}s`;
@@ -77,20 +79,20 @@ const RAW_TRACK_H = 12;
 const MAX_BARS = 420;
 /** Above this many frames the raw window is grouped so the DOM stays small. */
 const MAX_RAW_BARS = 420;
-/** Candidate ruler spans in seconds; the smallest one that fits the recording wins. */
-const SPANS = [
-  15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600, 900, 1200, 1800, 2400,
-  3000, 3600,
-];
+/** Smallest visible span in seconds. */
+const MIN_SPAN = 15;
 const TICK_STEPS = [
   1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400,
 ];
 
-/** Visible span: a nice value >= max(recorded * 1.05, 15); grows only when passed. */
+/**
+ * Visible span: ~20% headroom over the recording, rounded up to 5s (min 15s).
+ * Grows only when the playhead approaches the right edge, so the timeline
+ * never shows a large empty gap ahead of the recording.
+ */
 const niceSpan = (recorded: number) => {
-  const need = Math.max(recorded * 1.05, SPANS[0]);
-  for (const s of SPANS) if (s >= need) return s;
-  return Math.ceil(need / 900) * 900;
+  const need = Math.max(recorded * 1.2, MIN_SPAN);
+  return Math.ceil(need / 5) * 5;
 };
 
 /** Tick step giving ~5-7 ticks across the span (ties prefer the coarser step). */
@@ -181,23 +183,28 @@ const rawBarClass = (vad: number | null, debug: DecodeDebugEvent) => {
  * decision for that frame, so it keeps moving in silence and shows when the
  * VAD is on (speech) or off (noise).
  */
-const RawWindow: React.FC<{ debug: DecodeDebugEvent }> = ({ debug }) => {
-  const now = rawNow(debug);
+const RawWindow: React.FC<{ debug: DecodeDebugEvent; minimal?: boolean }> = ({
+  debug,
+  minimal = false,
+}) => {
   const bars = rawBars(debug);
-  const winSecs = debug.window_secs || 0;
-  const winLabel = winSecs.toFixed(winSecs % 1 === 0 ? 0 : 1);
   return (
     <div className="dbg-raw" dir="ltr">
-      <div className="dbg-raw-cap">
-        <span className="dbg-raw-title">
-          RAW INPUT · LAST {winLabel}s · VAD ON/OFF
-        </span>
-        <span className="dbg-grow" />
-        <span className="dbg-raw-time">
-          raw {fmtTime(debug.raw_recorded_secs)}
-        </span>
-        <span className={`dbg-raw-now ${now.cls}`}>{now.label}</span>
-      </div>
+      {!minimal && (
+        <div className="dbg-raw-cap">
+          <span className="dbg-raw-title">
+            RAW INPUT · LAST {(debug.window_secs || 0).toFixed(0)}S · VAD
+            ON/OFF
+          </span>
+          <span className="dbg-grow" />
+          <span className="dbg-raw-time">
+            raw {fmtTime(debug.raw_recorded_secs)}
+          </span>
+          <span className={`dbg-raw-now ${rawNow(debug).cls}`}>
+            {rawNow(debug).label}
+          </span>
+        </div>
+      )}
       <div className="dbg-raw-track">
         {bars.map((b, i) => (
           <i
@@ -219,19 +226,22 @@ const RawWindow: React.FC<{ debug: DecodeDebugEvent }> = ({ debug }) => {
 interface DebugProgressProps {
   debug: DecodeDebugEvent;
   pendingHint: string;
+  variant?: "detailed" | "minimal";
 }
 
 /**
  * The recording timeline, DAW-style, on the speech-gated clock: a rescaled
  * time ruler, one track with chunk regions, the hatched pending tail, the
  * speech-only waveform, bright cut lines, the live playhead, a legend/status
- * row, and directly below it the raw-input sliding window monitor.
+ * row (detailed only), and in minimal a per-chunk decode-time bar row.
  * Always LTR so time runs left to right even in RTL locales.
  */
 const DebugProgress: React.FC<DebugProgressProps> = ({
   debug,
   pendingHint,
+  variant = "detailed",
 }) => {
+  const minimal = variant === "minimal";
   const chunks = debug.chunks;
   const decoding = chunks.find((c) => c.state === "decoding");
   const span = niceSpan(debug.recorded_secs);
@@ -361,44 +371,75 @@ const DebugProgress: React.FC<DebugProgressProps> = ({
         </span>
       </div>
 
-      <div className="dbg-legend">
-        <span className="dbg-leg">
-          <i className="dbg-leg-sw done" />
-          done {fmtSecs(doneSecs)}
-        </span>
-        {decoding && (
-          <span className="dbg-leg dbg-leg-decoding">
-            <i className="dbg-leg-sw decoding" />#{decoding.index}{" "}
-            {fmtSecs(decoding.gated_end_secs - decoding.gated_start_secs)}
+      {minimal && (
+        <div className="dbg-decode">
+          {chunks.map((c) => {
+            const dur = Math.max(0, c.gated_end_secs - c.gated_start_secs);
+            // Decode cost as a fraction of the chunk's own width: a bar that
+            // reaches the chunk's right edge = exactly real-time; shorter =
+            // faster than real-time. Titles carry the exact numbers.
+            const ratio =
+              dur > 0 ? Math.min(1, (c.elapsed_ms ?? 0) / 1000 / dur) : 0;
+            return (
+              <div
+                key={`d-${c.index}`}
+                className={`dbg-dbar ${c.state}`}
+                style={{
+                  left: pct(c.gated_start_secs, span),
+                  width: pct(Math.max(0.004, dur * ratio), span),
+                }}
+                title={chunkTitle(c)}
+              />
+            );
+          })}
+        </div>
+      )}
+
+      {!minimal && (
+        <div className="dbg-legend">
+          <span className="dbg-leg">
+            <i className="dbg-leg-sw done" />
+            done {fmtSecs(doneSecs)}
           </span>
-        )}
-        <span className="dbg-leg">
-          <i
-            className={`dbg-leg-sw pending${debug.vad_failed ? " vad-failed" : ""}`}
-          />
-          pending {fmtSecs(pendingDur)}
-        </span>
-        <span className="dbg-leg dbg-leg-vad">
-          VAD speech {pcts.speech}% · silence {pcts.silence}% · pauses{" "}
-          {debug.pause_count} · last {fmtSecs2(debug.last_pause_secs)}
-        </span>
-        <span className={`dbg-leg-now ${now.cls}`}>{now.label}</span>
-      </div>
+          {decoding && (
+            <span className="dbg-leg dbg-leg-decoding">
+              <i className="dbg-leg-sw decoding" />#{decoding.index}{" "}
+              {fmtSecs(decoding.gated_end_secs - decoding.gated_start_secs)}
+            </span>
+          )}
+          <span className="dbg-leg">
+            <i
+              className={`dbg-leg-sw pending${debug.vad_failed ? " vad-failed" : ""}`}
+            />
+            pending {fmtSecs(pendingDur)}
+          </span>
+          <span className="dbg-leg dbg-leg-vad">
+            VAD speech {pcts.speech}% · silence {pcts.silence}% · pauses{" "}
+            {debug.pause_count} · last {fmtSecs2(debug.last_pause_secs)}
+          </span>
+          <span className={`dbg-leg-now ${now.cls}`}>{now.label}</span>
+        </div>
+      )}
     </div>
   );
 };
 
 /** Same shape as the timeline block, without a recording yet. */
-const DebugProgressPlaceholder: React.FC<{ label: string }> = ({ label }) => (
+const DebugProgressPlaceholder: React.FC<{
+  label: string;
+  variant?: "detailed" | "minimal";
+}> = ({ label, variant = "detailed" }) => (
   <div className="dbg-tl placeholder" dir="ltr">
     <div className="dbg-ruler">
       <span className="dbg-tick start">0:00</span>
       <span className="dbg-tick end">0:00</span>
     </div>
     <div className="dbg-track" />
-    <div className="dbg-legend">
-      <span className="dbg-leg dbg-leg-idle">{label}</span>
-    </div>
+    {variant !== "minimal" && (
+      <div className="dbg-legend">
+        <span className="dbg-leg dbg-leg-idle">{label}</span>
+      </div>
+    )}
   </div>
 );
 
@@ -417,7 +458,9 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
   direction,
   cancelLabel,
   onCancel,
+  variant = "detailed",
 }) => {
+  const minimal = variant === "minimal";
   const mode = debug?.mode ?? "waiting";
   const chunks = debug?.chunks ?? [];
   const decoding = chunks.find((c) => c.state === "decoding");
@@ -447,10 +490,14 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
       <div className="dbg">
         <div className="dbg-head">
           <span className={`sdot ${captureReady ? "ready" : "arming"}`} />
-          <span className="dbg-title">LIVE DECODE DEBUG</span>
-          <span className={`dbg-mode dbg-mode-${mode}`}>
-            {mode.toUpperCase()}
+          <span className="dbg-title">
+            {minimal ? "LIVE DECODE" : "LIVE DECODE DEBUG"}
           </span>
+          {!minimal && (
+            <span className={`dbg-mode dbg-mode-${mode}`}>
+              {mode.toUpperCase()}
+            </span>
+          )}
           <div className={`swave ${captureReady ? "ready" : "arming"}`}>
             {levels.map((v, i) => (
               <i
@@ -495,34 +542,53 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
 
         {!debug && (
           <>
-            <DebugProgressPlaceholder label="no audio yet" />
-            <div className="dbg-note">waiting for the decode plan…</div>
+            <DebugProgressPlaceholder
+              label="no audio yet"
+              variant={variant}
+            />
+            {!minimal && (
+              <div className="dbg-note">waiting for the decode plan…</div>
+            )}
           </>
         )}
 
         {debug && (
           <div className="dbg-body">
-            <div className="dbg-reason">{debug.reason}</div>
+            {!minimal && <div className="dbg-reason">{debug.reason}</div>}
 
             {mode === "waiting" && (
               <>
-                <DebugProgressPlaceholder label="no audio yet" />
-                <div className="dbg-note">
-                  Waiting for the model / engine to report its capabilities…
-                </div>
+                <DebugProgressPlaceholder
+                  label="no audio yet"
+                  variant={variant}
+                />
+                {!minimal && (
+                  <div className="dbg-note">
+                    Waiting for the model / engine to report its capabilities…
+                  </div>
+                )}
               </>
             )}
 
             {mode === "none" && (
               <div className="dbg-note">
-                NO LIVE DECODE — nothing is transcribed while you speak. The
-                whole recording is decoded in one batch run after you stop.
-                (Chunking only happens in batch when long_form_chunking is ON
-                and the model is neither streaming nor long_form.)
+                {minimal
+                  ? "no live decode — batch after you stop"
+                  : "NO LIVE DECODE — nothing is transcribed while you speak. The whole recording is decoded in one batch run after you stop. (Chunking only happens in batch when long_form_chunking is ON and the model is neither streaming nor long_form.)"}
               </div>
             )}
 
-            {mode === "stream" && debug.stream && (
+            {mode === "stream" && debug.stream && minimal && (
+              <div className="dbg-row">
+                <span className="dbg-k">STREAM</span>
+                <span>
+                  {fmtSecs(debug.stream.streamed_secs)} ·{" "}
+                  {debug.stream.realtime_factor.toFixed(1)}x RT
+                </span>
+              </div>
+            )}
+
+            {mode === "stream" && debug.stream && !minimal && (
               <div className="dbg-section">
                 <div className="dbg-row">
                   <span className="dbg-k">STREAM</span>
@@ -551,9 +617,15 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
 
             {mode === "chunked" && (
               <>
-                <DebugProgress debug={debug} pendingHint={pendingHint} />
-                <RawWindow debug={debug} />
+                <DebugProgress
+                  debug={debug}
+                  pendingHint={pendingHint}
+                  variant={variant}
+                />
+                <RawWindow debug={debug} minimal={minimal} />
 
+                {!minimal && (
+                <>
                 <div className="dbg-section">
                   <div className="dbg-row">
                     <span className="dbg-k">THRESHOLDS</span>
@@ -660,6 +732,8 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
                     <span className="dbg-cmeta">{pendingHint}</span>
                   </div>
                 </div>
+                </>
+                )}
               </>
             )}
           </div>

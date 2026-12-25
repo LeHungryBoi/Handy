@@ -516,7 +516,8 @@
             "none": "无",
             "minimal": "精简",
             "live": "实时",
-            "debug": "调试"
+            "debug": "调试",
+            "debug_minimal": "调试 · 极简"
           }
         },
         "position": {

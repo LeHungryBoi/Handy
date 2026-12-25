@@ -22,6 +22,7 @@ type OverlayState =
   | "recording"
   | "streaming"
   | "debug"
+  | "debug_minimal"
   | "transcribing"
   | "processing"
   | "notice"
@@ -116,7 +117,8 @@ const RecordingOverlay: React.FC = () => {
         if (
           overlayState === "recording" ||
           overlayState === "streaming" ||
-          overlayState === "debug"
+          overlayState === "debug" ||
+          overlayState === "debug_minimal"
         ) {
           setCaptureReady(false);
           smoothedLevelsRef.current = Array(16).fill(0);
@@ -244,7 +246,9 @@ const RecordingOverlay: React.FC = () => {
   // Elapsed capture timer starts only once microphone samples are flowing.
   useEffect(() => {
     if (
-      (state !== "streaming" && state !== "debug") ||
+      (state !== "streaming" &&
+        state !== "debug" &&
+        state !== "debug_minimal") ||
       !isVisible ||
       !captureReady
     )
@@ -380,7 +384,7 @@ const RecordingOverlay: React.FC = () => {
     : undefined;
 
   // ---- Debug overlay: live-decode chunking panel (overlay_style: debug) ----
-  if (state === "debug") {
+  if (state === "debug" || state === "debug_minimal") {
     return (
       <DebugOverlay
         debug={debugInfo}
@@ -391,6 +395,7 @@ const RecordingOverlay: React.FC = () => {
         direction={direction}
         cancelLabel={t("tray.cancel")}
         onCancel={() => commands.cancelOperation()}
+        variant={state === "debug" ? "detailed" : "minimal"}
       />
     );
   }

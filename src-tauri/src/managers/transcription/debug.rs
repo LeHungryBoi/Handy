@@ -339,6 +339,7 @@ fn emit(app: &AppHandle, event: &DecodeDebugEvent) {
 
 fn debug_enabled(app: &AppHandle) -> bool {
     get_settings(app).overlay_style == OverlayStyle::Debug
+        || get_settings(app).overlay_style == OverlayStyle::DebugMinimal
 }
 
 fn on_off(value: bool) -> &'static str {
@@ -452,7 +453,10 @@ impl DebugReporter {
         Self {
             app: app.clone(),
             shared: Arc::new(Mutex::new(Shared {
-                enabled: settings.overlay_style == OverlayStyle::Debug,
+                enabled: matches!(
+                    settings.overlay_style,
+                    OverlayStyle::Debug | OverlayStyle::DebugMinimal
+                ),
                 event,
                 started: now,
                 last_tick_emit: now - TICK_INTERVAL,

@@ -60,7 +60,11 @@ const OVERLAY_STREAM_HEIGHT: f64 = 120.0;
 // RecordingOverlay.css (`.dbg`).
 const OVERLAY_DEBUG_WIDTH: f64 = 620.0;
 const OVERLAY_DEBUG_HEIGHT: f64 = 460.0;
+/// The minimal debug variant keeps only the two timelines, so its window is
+/// much shorter than the detailed panel.
+const OVERLAY_DEBUG_MIN_HEIGHT: f64 = 300.0;
 const DEBUG_STATE: &str = "debug";
+const DEBUG_MIN_STATE: &str = "debug_minimal";
 
 const NOTICE_STATE: &str = "notice";
 const LIVE_NOTICE_STATE: &str = "live_notice";
@@ -86,6 +90,8 @@ fn notice_state(session_is_live: bool) -> &'static str {
 fn overlay_dimensions(state: &str) -> (f64, f64) {
     if state == DEBUG_STATE {
         (OVERLAY_DEBUG_WIDTH, OVERLAY_DEBUG_HEIGHT)
+    } else if state == DEBUG_MIN_STATE {
+        (OVERLAY_DEBUG_WIDTH, OVERLAY_DEBUG_MIN_HEIGHT)
     } else if is_live_state(state) {
         (OVERLAY_STREAM_WIDTH, OVERLAY_STREAM_HEIGHT)
     } else {
@@ -322,6 +328,7 @@ static WINDOWS_OVERLAY_IS_STREAMING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
 static WINDOWS_OVERLAY_IS_DEBUG: AtomicBool = AtomicBool::new(false);
+static WINDOWS_OVERLAY_IS_DEBUG_MIN: AtomicBool = AtomicBool::new(false);
 
 /// Windows accessibility text size (Settings > Accessibility > Text size), a
 /// separate axis from display scaling that WebView2 applies as a document zoom.
@@ -593,6 +600,8 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
             WINDOWS_OVERLAY_IS_STREAMING.store(is_live_state(state), Ordering::Relaxed);
             #[cfg(target_os = "windows")]
             WINDOWS_OVERLAY_IS_DEBUG.store(state == DEBUG_STATE, Ordering::Relaxed);
+            #[cfg(target_os = "windows")]
+            WINDOWS_OVERLAY_IS_DEBUG_MIN.store(state == DEBUG_MIN_STATE, Ordering::Relaxed);
             let size_elapsed = size_started.elapsed();
 
             let pos_started = std::time::Instant::now();
@@ -684,10 +693,14 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "processing");
 }
 
-/// Shows the large debug overlay that displays the live decoder's chunking
-/// state, thresholds and per-chunk timings
-pub fn show_debug_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, DEBUG_STATE);
+/// Shows the debug panel for `minimal` (two timelines only) or the detailed
+/// variant (timelines + thresholds + chunk list).
+pub fn show_debug_panel(app_handle: &AppHandle, minimal: bool) {
+    if minimal {
+        show_overlay_state(app_handle, DEBUG_MIN_STATE);
+    } else {
+        show_overlay_state(app_handle, DEBUG_STATE);
+    }
 }
 
 /// Shows `notice` in place of the session's overlay and fades it after
@@ -753,7 +766,9 @@ fn update_overlay_position_on_main(app_handle: &AppHandle) {
 
         #[cfg(target_os = "windows")]
         {
-            let state = if WINDOWS_OVERLAY_IS_DEBUG.load(Ordering::Relaxed) {
+            let state = if WINDOWS_OVERLAY_IS_DEBUG_MIN.load(Ordering::Relaxed) {
+                DEBUG_MIN_STATE
+            } else if WINDOWS_OVERLAY_IS_DEBUG.load(Ordering::Relaxed) {
                 DEBUG_STATE
             } else if WINDOWS_OVERLAY_IS_STREAMING.load(Ordering::Relaxed) {
                 "streaming"

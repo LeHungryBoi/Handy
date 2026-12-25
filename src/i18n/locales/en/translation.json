@@ -516,7 +516,8 @@
             "none": "None",
             "minimal": "Minimal",
             "live": "Live",
-            "debug": "Debug"
+            "debug": "Debug",
+            "debug_minimal": "Debug · Minimal"
           }
         },
         "position": {

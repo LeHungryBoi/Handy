@@ -687,6 +687,45 @@
   overflow: hidden;
   flex: none;
 }
+
+/* Minimal variant: per-chunk decode-time bars. A bar spanning its chunk's
+   full width = decoded at exactly real-time; shorter = faster. */
+.dbg-decode {
+  position: relative;
+  width: 100%;
+  height: 9px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-text) 5%, transparent);
+  box-shadow: inset 0 0 0 1px var(--s-border);
+  overflow: hidden;
+  flex: none;
+}
+.dbg-dbar {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  border-radius: 3px;
+  background: color-mix(in srgb, #f5a623 62%, transparent);
+  box-shadow: inset 0 0 0 1px rgba(245, 166, 35, 0.45);
+  z-index: 1;
+}
+.dbg-dbar.decoding {
+  background: color-mix(in srgb, var(--s-accent) 55%, transparent);
+  animation: dbg-dbar-pulse 1.1s ease-in-out infinite;
+  min-width: 4px;
+}
+.dbg-dbar.failed {
+  background: color-mix(in srgb, #e5484d 70%, transparent);
+}
+@keyframes dbg-dbar-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
 .dbg-tl.placeholder .dbg-track {
   background: transparent;
   border: 1px dashed var(--s-border);
