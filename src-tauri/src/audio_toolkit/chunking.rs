@@ -437,17 +437,24 @@ impl Chunker {
             let pending = scored - self.start;
             let min = self.profile.min_chunk;
             let max = self.profile.max_chunk;
-            // The trailing pause: audio since the last speech segment ended.
-            // `speech_segments` only closes a segment after a confirmed pause,
-            // so this is 0 while the user is speaking or before it is confirmed.
+            // The trailing pause of the CURRENT pending chunk: audio since its
+            // last speech segment ended. A segment ending before `self.start`
+            // (or none at all, e.g. pure leading silence or a <250ms blip that
+            // `speech_segments` drops) must not count as a pause after speech:
+            // cutting then emits a silence chunk whose speech-gated width is
+            // ~0, and blocks the worker decoding silence first.
             let speech_end = speech_segments(&self.probs, self.frame_samples, scored)
-                .last()
-                .map_or(0, |segment| segment.end);
-            let gap = scored - speech_end;
-            let pause_cut = (gap > 0
-                && pending >= min
-                && (pending >= self.profile.target || gap >= EAGER_PAUSE_SAMPLES))
-                .then(|| (speech_end + gap / 2).max(self.start + min).min(scored));
+                .into_iter()
+                .rev()
+                .find(|segment| segment.end > self.start)
+                .map(|segment| segment.end);
+            let pause_cut = speech_end.and_then(|end| {
+                let gap = scored.saturating_sub(end);
+                (gap > 0
+                    && pending >= min
+                    && (pending >= self.profile.target || gap >= EAGER_PAUSE_SAMPLES))
+                    .then(|| (end + gap / 2).max(self.start + min).min(scored))
+            });
             let cut = match pause_cut {
                 Some(cut) => cut,
                 None if pending >= max => self.start + max,
@@ -531,11 +538,8 @@ impl Chunker {
             let real = tail.len();
             tail.resize(frame, 0.0);
             self.probs.extend(scorer.score(&tail)?);
-            self.frame_peaks.push(
-                tail[..real]
-                    .iter()
-                    .fold(0.0f32, |max, &s| max.max(s.abs())),
-            );
+            self.frame_peaks
+                .push(tail[..real].iter().fold(0.0f32, |max, &s| max.max(s.abs())));
             return Ok(self.len);
         }
         Ok(scored + whole)
@@ -853,6 +857,62 @@ mod tests {
         // Every chunk stays within the live profile's max (7 s), and the cuts
         // land in the pauses (each chunk ends just after 5.5, 11.5, ...).
         assert!(secs.iter().all(|&s| s <= 7.05), "{secs:?}");
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    fn live_chunker() -> Chunker {
+        Chunker::with_profile(
+            Box::new(|| {
+                Ok(Box::new(ScriptedScorer {
+                    scored: Arc::new(AtomicUsize::new(0)),
+                    calls: 0,
+                    fail_on: None,
+                }) as Box<dyn SpeechScorer>)
+            }),
+            ChunkProfile::LIVE,
+        )
+    }
+
+    #[test]
+    fn live_does_not_cut_leading_silence_at_a_pause() {
+        let mut pcm = clip(&vec![0.0; s(5.0) / FRAME]);
+        pcm.extend(clip(&vec![1.0; s(2.0) / FRAME]));
+        pcm.extend(clip(&vec![0.0; s(1.0) / FRAME]));
+        let mut chunker = live_chunker();
+        let mut live = Vec::new();
+        for frame in pcm.chunks(FRAME) {
+            live.extend(chunker.push(frame));
+        }
+        assert_eq!(
+            live.len(),
+            1,
+            "one cut after the speech, none during silence"
+        );
+        // The cut lands in the pause after the 2 s utterance, so the chunk's
+        // speech spans the whole utterance rather than a tiny sliver at 0 s.
+        assert!(live[0].len() > s(2.0), "chunk len {}", live[0].len());
+        live.extend(chunker.finish());
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn live_does_not_pause_cut_a_short_blip_chunk() {
+        // A 150 ms sound is below MIN_SPEECH_SAMPLES (250 ms), so
+        // `speech_segments` returns no segment for it. It must not trigger a
+        // `min_chunk` pause cut at 1.5 s with only ~0.15 s of speech.
+        let mut pcm = clip(&vec![0.0; s(1.0) / FRAME]);
+        pcm.extend(clip(&vec![1.0; s(0.15) / FRAME]));
+        pcm.extend(clip(&vec![0.0; s(2.0) / FRAME]));
+        let mut chunker = live_chunker();
+        let mut live = Vec::new();
+        for frame in pcm.chunks(FRAME) {
+            live.extend(chunker.push(frame));
+        }
+        assert!(
+            live.is_empty(),
+            "no pause cut without a confirmed speech segment"
+        );
+        live.extend(chunker.finish());
         assert_eq!(live.concat(), pcm, "every sample once, in order");
     }
 

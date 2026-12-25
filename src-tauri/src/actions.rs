@@ -592,7 +592,14 @@ impl ShortcutAction for TranscribeAction {
             streaming: model_supports_streaming,
             long_form: false,
         };
-        if live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
+        // Debug overlays also start on batch-only plans: the worker runs a
+        // VAD-only monitor session so the live timelines never go blank.
+        if live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None
+            || matches!(
+                settings.overlay_style,
+                OverlayStyle::Debug | OverlayStyle::DebugMinimal
+            )
+        {
             tm.start_stream();
         }
         let plan_elapsed = plan_started.elapsed();

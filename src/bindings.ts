@@ -1229,7 +1229,7 @@ start_secs: number; end_secs: number;
  */
 gated_start_secs: number; gated_end_secs: number; 
 /**
- * "decoding" | "done" | "failed"
+ * "decoding" | "done" | "failed" | "planned" (monitor-only cut preview)
  */
 state: string; elapsed_ms: number | null; realtime_factor: number | null; chars: number | null; error: string | null }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"

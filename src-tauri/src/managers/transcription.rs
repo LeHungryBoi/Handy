@@ -189,12 +189,13 @@ impl StreamRouter {
 
     /// Open a fresh command channel for a new streaming session. Any previous
     /// session's real-time debug reporter is stopped so its worker's late
-    /// snapshots can no longer reach the overlay. `raw` picks between every
-    /// recorded frame (chunked live decode) and the recorder's VAD-passed
-    /// frames (streaming models).
-    fn open(&self, raw: bool, worker_id: u64) -> (mpsc::Receiver<StreamCmd>, Arc<AtomicBool>) {
+    /// snapshots can no longer reach the overlay. Starts with raw frames so
+    /// every recorded frame from sample 0 reaches the chunker and audio clock
+    /// while the model loads; `attach_session_for` switches to VAD-gated frames
+    /// once a loaded streaming model attaches.
+    fn open(&self, worker_id: u64) -> (mpsc::Receiver<StreamCmd>, Arc<AtomicBool>) {
         self.clock.reset();
-        self.raw.store(raw, Ordering::Relaxed);
+        self.raw.store(true, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<StreamCmd>();
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut route_guard = self.route.lock().unwrap();
@@ -238,15 +239,35 @@ impl StreamRouter {
         }
     }
 
-    /// Attach the session's debug reporter for real-time audio ticks, only if
-    /// this worker still owns the route.
-    fn attach_session_for(
+    /// Attach the pre-load waiting reporter and the raw window's VAD, only if
+    /// this worker still owns the route. Returns whether it attached.
+    fn attach_waiting_for(
         &self,
         worker_id: u64,
-        raw: bool,
         reporter: debug::DebugReporter,
         window_vad: Option<Box<dyn crate::audio_toolkit::vad::SpeechScorer>>,
-    ) {
+    ) -> bool {
+        let route_guard = self.route.lock().unwrap();
+        if !self.open.load(Ordering::Relaxed)
+            || route_guard
+                .as_ref()
+                .map(|route| route.worker_id != worker_id)
+                .unwrap_or(true)
+        {
+            return false;
+        }
+        if let Some(scorer) = window_vad {
+            self.clock.attach_vad(scorer);
+        }
+        *self.debug.lock().unwrap() = Some(reporter);
+        true
+    }
+
+    /// Attach the session's debug reporter for real-time audio ticks, only if
+    /// this worker still owns the route. Swaps under the reporter lock so no
+    /// stale waiting tick can emit after the session's first snapshot, and keeps
+    /// the raw window's VAD (and its pre-load history) running.
+    fn attach_session_for(&self, worker_id: u64, raw: bool, reporter: debug::DebugReporter) {
         let route_guard = self.route.lock().unwrap();
         if !self.open.load(Ordering::Relaxed)
             || route_guard
@@ -257,10 +278,10 @@ impl StreamRouter {
             return;
         }
         self.raw.store(raw, Ordering::Relaxed);
-        if let Some(scorer) = window_vad {
-            self.clock.attach_vad(scorer);
+        let mut slot = self.debug.lock().unwrap();
+        if let Some(prev) = slot.replace(reporter) {
+            prev.stop();
         }
-        *self.debug.lock().unwrap() = Some(reporter);
     }
 
     /// Forward a 16 kHz frame that passed the recorder's VAD to the active
@@ -935,17 +956,13 @@ impl TranscriptionManager {
             warn!("start_stream superseded a previous session's live worker");
         }
         let worker_id = self.next_stream_worker_id.fetch_add(1, Ordering::Relaxed);
-        self.active_stream_worker.store(worker_id, Ordering::Release);
-        // Chunked live decode wants every recorded frame, pauses included, so
-        // the chunker's own VAD can see where the pauses are; streaming models
-        // keep the recorder's VAD-gated frames.
-        let settings = get_settings(&self.app_handle);
-        let streaming = self
-            .model_manager
-            .get_model_info(&settings.selected_model)
-            .map(|info| info.supports_streaming)
-            .unwrap_or(false);
-        let (rx, cancelled) = self.router.open(!streaming, worker_id);
+        self.active_stream_worker
+            .store(worker_id, Ordering::Release);
+        // Start with raw frames (pauses included): while the model loads we
+        // don't yet know whether the run path is chunked, and the chunker + raw
+        // window both need every frame from sample 0. `attach_session_for`
+        // switches to VAD-gated frames if the loaded model streams.
+        let (rx, cancelled) = self.router.open(worker_id);
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
@@ -964,7 +981,30 @@ impl TranscriptionManager {
             stream_active: Arc::clone(&self.stream_active),
         };
         let debug_session = worker_id as u32;
-        debug::emit_waiting(&self.app_handle, debug_session);
+        // While the model loads, keep the raw input window scoring on the audio
+        // thread and emitting waiting snapshots, so both debug overlay variants
+        // draw live input and can show "Loading model…" instead of an empty card.
+        let pre_settings = get_settings(&self.app_handle);
+        let window_vad = if matches!(
+            pre_settings.overlay_style,
+            OverlayStyle::Debug | OverlayStyle::DebugMinimal
+        ) {
+            create_detector(pre_settings.vad_backend, &self.app_handle).ok()
+        } else {
+            None
+        };
+        let waiting_debug = debug::DebugReporter::waiting(
+            &self.app_handle,
+            debug_session,
+            &pre_settings.selected_model,
+            self.router.clock(),
+        );
+        if self
+            .router
+            .attach_waiting_for(worker_id, waiting_debug.clone(), window_vad)
+        {
+            waiting_debug.emit_initial();
+        }
 
         // Wait for any in-progress model load to finish (start_stream races the
         // background load kicked off when recording starts).
@@ -982,16 +1022,18 @@ impl TranscriptionManager {
         if !self.router.is_current(worker_id) {
             // This session was superseded while waiting for the model; another
             // worker owns the overlay and router now.
+            waiting_debug.stop();
             return;
         }
         let Some(info) = self.engine.loaded() else {
+            waiting_debug.stop();
+            self.router.clear_for(worker_id);
             debug::emit_no_model(&self.app_handle, debug_session, &model_id);
             info!(
                 "Live preview: model '{}' is not a loaded transcribe-cpp model; \
                  streaming is unavailable, using batch transcription",
                 model_id
             );
-            self.router.clear_for(worker_id);
             drain_until_finalize(rx);
             return;
         };
@@ -1021,24 +1063,21 @@ impl TranscriptionManager {
             debug.stop();
             return;
         }
-        // The loaded model decides for real: chunked decode takes raw audio,
-        // streaming takes VAD-gated frames. The raw input window of the debug
-        // overlay gets its own real-time VAD on the audio delivery thread, so
-        // its on/off colours stay live while the worker decodes a chunk.
-        let raw = matches!(mode, LiveDecode::Chunked);
-        let window_vad = if raw
-            && matches!(
-                settings.overlay_style,
-                OverlayStyle::Debug | OverlayStyle::DebugMinimal
-            )
-        {
-            create_detector(settings.vad_backend, &self.app_handle).ok()
-        } else {
-            None
-        };
+        // The loaded model decides for real: chunked decode (and the batch-only
+        // monitor session) takes raw audio, streaming takes VAD-gated frames.
+        // The raw window's VAD attached before the model wait keeps running on
+        // the audio thread, so its colours stay live and continuous throughout.
+        let raw = matches!(mode, LiveDecode::Chunked | LiveDecode::None);
         self.router
-            .attach_session_for(worker_id, raw, debug.clone(), window_vad);
+            .attach_session_for(worker_id, raw, debug.clone());
         debug.emit_initial();
+        if mode == LiveDecode::None {
+            // Batch-only model: keep the route and debug reporter live and feed
+            // a VAD-only chunker so both debug timelines, live cuts and the raw
+            // window keep animating, then hand off to batch on stop (`Ok(None)`).
+            self.run_monitor_session(rx, cancelled, &settings, debug);
+            return;
+        }
         let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id, debug) else {
             // Nothing to decode live: the recording is transcribed in batch.
             self.router.clear_for(worker_id);
@@ -1068,6 +1107,64 @@ impl TranscriptionManager {
         // The channel closed without finalize/cancel; dropping the session
         // resets the worker's stream. `_worker` drops after, clearing this
         // worker's flags.
+    }
+
+    /// Keeps the debug overlay's two timelines, segment cuts and raw input
+    /// window live for a recording whose model is transcribed in batch after
+    /// stop. Runs a VAD-only chunker for segment/waveform visualization — never
+    /// decodes chunks on the model — and replies `None` on finalize so the
+    /// caller runs its normal batch transcription.
+    fn run_monitor_session(
+        &self,
+        rx: mpsc::Receiver<StreamCmd>,
+        cancelled: Arc<AtomicBool>,
+        settings: &AppSettings,
+        debug: debug::DebugReporter,
+    ) {
+        use crate::audio_toolkit::chunking::{ChunkProfile, Chunker};
+
+        let backend = settings.vad_backend;
+        let app_handle = self.app_handle.clone();
+        let mut chunker = Chunker::with_profile(
+            Box::new(move || create_detector(backend, &app_handle)),
+            ChunkProfile::LIVE,
+        );
+        let mut planned_offset = 0usize;
+        let mut planned_count = 0u32;
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(120)) {
+                Ok(StreamCmd::Feed(pcm)) => {
+                    if cancelled.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    self.touch_activity();
+                    let cuts = chunker.push(pcm);
+                    for cut in cuts {
+                        planned_count += 1;
+                        let start = planned_offset;
+                        let end = start + cut.len();
+                        planned_offset = end;
+                        debug.chunk_planned(
+                            &chunker,
+                            planned_count,
+                            start as f64 / 16_000.0,
+                            end as f64 / 16_000.0,
+                        );
+                    }
+                    debug.tick(&chunker, "recording", false);
+                }
+                Ok(StreamCmd::Finalize { reply, .. }) => {
+                    debug.set_stage("finalizing");
+                    let _ = reply.send(Ok(None));
+                    return;
+                }
+                Ok(StreamCmd::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    debug.tick(&chunker, "recording", false);
+                }
+            }
+        }
     }
 
     /// Flush the live decode (a stream, or chunks decoded while recording)
