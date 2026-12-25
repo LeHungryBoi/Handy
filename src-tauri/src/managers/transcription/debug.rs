@@ -380,7 +380,11 @@ struct Shared {
     enabled: bool,
     event: DecodeDebugEvent,
     started: Instant,
-    last_emit: Instant,
+    /// Throttle clocks are per source: the audio-thread ticks, worker ticks
+    /// and stream ticks must never starve each other's emissions.
+    last_tick_emit: Instant,
+    last_audio_emit: Instant,
+    last_stream_emit: Instant,
 }
 
 /// Cheap cloneable handle used by the stream worker and the streaming
@@ -451,7 +455,9 @@ impl DebugReporter {
                 enabled: settings.overlay_style == OverlayStyle::Debug,
                 event,
                 started: now,
-                last_emit: now,
+                last_tick_emit: now - TICK_INTERVAL,
+                last_audio_emit: now - TICK_INTERVAL,
+                last_stream_emit: now - TICK_INTERVAL,
             })),
             clock,
         }
@@ -462,8 +468,6 @@ impl DebugReporter {
         self.update(|_| true);
     }
 
-    /// Locks the shared state, mutates it, and emits when `mutate` returns
-    /// true. No-op while reporting is off.
     /// Stops this reporter from emitting any more events (e.g. a newer
     /// session took over the overlay). Used on session handoff so an older
     /// worker's late snapshots never overwrite the active session's.
@@ -472,6 +476,8 @@ impl DebugReporter {
         shared.enabled = false;
     }
 
+    /// Locks the shared state, mutates it, and emits when `mutate` returns
+    /// true. No-op while reporting is off. Does not touch any throttle clock.
     fn update(&self, mutate: impl FnOnce(&mut Shared) -> bool) {
         let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if !shared.enabled {
@@ -485,7 +491,6 @@ impl DebugReporter {
             .elapsed()
             .as_millis()
             .min(u32::MAX as u128) as u32;
-        shared.last_emit = Instant::now();
         let event = shared.event.clone();
         drop(shared);
         emit(&self.app, &event);
@@ -496,12 +501,11 @@ impl DebugReporter {
     /// events per second at most.
     pub fn tick(&self, chunker: &Chunker, stage: &str, force: bool) {
         self.update(|shared| {
-            if !force && shared.last_emit.elapsed() < TICK_INTERVAL {
+            if !force && shared.last_tick_emit.elapsed() < TICK_INTERVAL {
                 return false;
             }
-            apply_chunker(&mut shared.event, chunker, stage, &self.clock);
-            apply_vad(&mut shared.event, chunker);
-            apply_view(&mut shared.event, chunker, &self.clock);
+            shared.last_tick_emit = Instant::now();
+            refresh_chunker_view(&mut shared.event, chunker, stage, &self.clock);
             true
         });
     }
@@ -509,18 +513,19 @@ impl DebugReporter {
     /// Real-time refresh from the audio delivery thread: advances the raw
     /// audio clock and the raw input sliding window while the worker is busy
     /// decoding, leaving the gated top timeline at its last value. Throttled
-    /// like [`tick`](Self::tick).
+    /// on its own clock, independent of [`tick`](Self::tick).
     pub fn audio_tick(&self) {
         self.update(|shared| {
-            if shared.last_emit.elapsed() < TICK_INTERVAL {
+            if shared.last_audio_emit.elapsed() < TICK_INTERVAL {
                 return false;
             }
+            shared.last_audio_emit = Instant::now();
             apply_window(&mut shared.event, &self.clock);
             true
         });
     }
 
-    pub fn chunk_started(&self, index: u32, start_secs: f64, end_secs: f64) {
+    pub fn chunk_started(&self, chunker: &Chunker, index: u32, start_secs: f64, end_secs: f64) {
         self.update(|shared| {
             shared.event.chunks.push(ChunkDebugInfo {
                 index,
@@ -534,12 +539,12 @@ impl DebugReporter {
                 chars: None,
                 error: None,
             });
-            shared.event.stage = "recording".to_string();
+            refresh_chunker_view(&mut shared.event, chunker, "recording", &self.clock);
             true
         });
     }
 
-    pub fn chunk_done(&self, index: u32, elapsed: Duration, audio_secs: f64, chars: usize) {
+    pub fn chunk_done(&self, chunker: &Chunker, index: u32, elapsed: Duration, audio_secs: f64, chars: usize) {
         self.update(|shared| {
             let elapsed_secs = elapsed.as_secs_f64().max(1e-6);
             if let Some(chunk) = shared.event.chunks.iter_mut().find(|c| c.index == index) {
@@ -548,27 +553,29 @@ impl DebugReporter {
                 chunk.realtime_factor = Some(audio_secs / elapsed_secs);
                 chunk.chars = Some(chars.min(u32::MAX as usize) as u32);
             }
+            refresh_chunker_view(&mut shared.event, chunker, "recording", &self.clock);
             true
         });
     }
 
-    pub fn chunk_failed(&self, index: u32, error: &str) {
+    pub fn chunk_failed(&self, chunker: &Chunker, index: u32, error: &str) {
         self.update(|shared| {
             if let Some(chunk) = shared.event.chunks.iter_mut().find(|c| c.index == index) {
                 chunk.state = "failed".to_string();
                 chunk.error = Some(error.to_string());
             }
+            refresh_chunker_view(&mut shared.event, chunker, "recording", &self.clock);
             true
         });
     }
 
-    /// Refreshes the streaming counters; throttled like [`tick`](Self::tick)
-    /// unless `force` is set.
+    /// Refreshes the streaming counters; throttled on its own clock.
     pub fn stream_tick(&self, perf: &StreamPerf, force: bool) {
         self.update(|shared| {
-            if !force && shared.last_emit.elapsed() < TICK_INTERVAL {
+            if !force && shared.last_stream_emit.elapsed() < TICK_INTERVAL {
                 return false;
             }
+            shared.last_stream_emit = Instant::now();
             shared.event.stream = Some(perf.debug_info());
             if force && shared.event.stage != "finalizing" {
                 shared.event.stage = "recording".to_string();
@@ -584,6 +591,20 @@ impl DebugReporter {
             true
         });
     }
+}
+
+/// Refreshes all chunker-derived fields together, so every snapshot (ticks
+/// and chunk state changes alike) has consistent counters, waveform and
+/// chunk positions on the speech-gated timeline.
+fn refresh_chunker_view(
+    event: &mut DecodeDebugEvent,
+    chunker: &Chunker,
+    stage: &str,
+    clock: &AudioClock,
+) {
+    apply_chunker(event, chunker, stage, clock);
+    apply_vad(event, chunker);
+    apply_view(event, chunker, clock);
 }
 
 fn apply_chunker(event: &mut DecodeDebugEvent, chunker: &Chunker, stage: &str, clock: &AudioClock) {

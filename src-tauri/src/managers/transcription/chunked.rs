@@ -185,7 +185,12 @@ impl<'a> ChunkedDecode<'a> {
             self.chunks_handled += 1;
             let index = self.chunks_handled;
             if let Some(debug) = &self.debug {
-                debug.chunk_started(index, start as f64 / 16_000.0, end as f64 / 16_000.0);
+                debug.chunk_started(
+                    &self.chunker,
+                    index,
+                    start as f64 / 16_000.0,
+                    end as f64 / 16_000.0,
+                );
             }
             // The first chunk picks the language for every chunk.
             let run_options = self.setup.resolve(self.tm, &chunk).run_options.clone();
@@ -201,7 +206,7 @@ impl<'a> ChunkedDecode<'a> {
                     self.decoded_samples = end;
                     let elapsed = started.elapsed();
                     if let Some(debug) = &self.debug {
-                        debug.chunk_done(index, elapsed, audio_secs, chars);
+                        debug.chunk_done(&self.chunker, index, elapsed, audio_secs, chars);
                     }
                     // Real-time factor: audio seconds decoded per second of
                     // wall clock. Floored so a near-instant decode reports a
@@ -218,7 +223,7 @@ impl<'a> ChunkedDecode<'a> {
                 Err(e) => {
                     info!("Chunk decoding stopped: {}", e);
                     if let Some(debug) = &self.debug {
-                        debug.chunk_failed(index, &e.to_string());
+                        debug.chunk_failed(&self.chunker, index, &e.to_string());
                     }
                     self.failure = Some(e);
                 }
