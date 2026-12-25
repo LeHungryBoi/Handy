@@ -40,11 +40,18 @@ jobs:
             -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
           git config --system core.longpaths true
 
+      # sponsor-images/com2.png is a reserved DOS device name (COM2), so a full
+      # checkout fails on Windows NTFS. The images are only for the README, so
+      # skip that directory the same way the local clone does.
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/sponsor-images/
+          sparse-checkout-cone-mode: false
 
       - name: Collect build info
         id: info
