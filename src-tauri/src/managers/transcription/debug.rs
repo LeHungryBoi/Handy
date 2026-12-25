@@ -3,7 +3,6 @@
 //! timing. Emitted as `decode-debug-event` while the overlay style is Debug;
 //! silent otherwise so normal sessions pay nothing for it.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,30 +44,40 @@ struct AudioClockInner {
     window: Option<WindowVad>,
 }
 
-/// Real-time VAD + peaks of the raw input, kept as a ring of the last
-/// `WINDOW_SECS` seconds of VAD frames.
+/// Real-time VAD + peaks of the raw input: every scored frame of the recording
+/// (so the top, speech-gated timeline can advance in real time while the decode
+/// worker is busy with a chunk) and a sliding ring of the last `WINDOW_SECS`
+/// seconds for the raw input window.
 struct WindowVad {
     scorer: Box<dyn SpeechScorer>,
     frame: usize,
     /// Raw samples of the frame being assembled (the recorder delivers frames
     /// of the scorer's size, but the clock does not rely on that).
     buf: Vec<f32>,
-    capacity: usize,
-    peaks: VecDeque<f32>,
-    probs: VecDeque<f32>,
+    /// Whole-recording peak amplitude per frame, parallel to `probs`, oldest
+    /// first. Frame `i` covers raw samples starting at `offset_samples`.
+    peaks: Vec<f32>,
+    /// Whole-recording speech probability per frame, oldest first.
+    probs: Vec<f32>,
+    /// How many of the newest frames the raw sliding window shows.
+    window_frames: usize,
+    /// Raw sample index the first scored frame starts at: frames delivered
+    /// before the VAD attached were counted but not scored.
+    offset_samples: usize,
 }
 
 impl WindowVad {
-    fn new(scorer: Box<dyn SpeechScorer>) -> Self {
+    fn new(scorer: Box<dyn SpeechScorer>, offset_samples: usize) -> Self {
         let frame = scorer.frame_samples().max(1);
-        let capacity = ((WINDOW_SECS * 16_000.0) as usize / frame).max(1);
+        let window_frames = ((WINDOW_SECS * 16_000.0) as usize / frame).max(1);
         Self {
             scorer,
             frame,
             buf: Vec::with_capacity(frame),
-            capacity,
-            peaks: VecDeque::with_capacity(capacity),
-            probs: VecDeque::with_capacity(capacity),
+            peaks: Vec::new(),
+            probs: Vec::new(),
+            window_frames,
+            offset_samples,
         }
     }
 
@@ -84,14 +93,19 @@ impl WindowVad {
                 Err(_) => 0.0,
             };
             self.buf.clear();
-            if self.peaks.len() == self.capacity {
-                self.peaks.pop_front();
-                self.probs.pop_front();
-            }
-            self.peaks.push_back(peak);
-            self.probs.push_back(prob);
+            self.peaks.push(peak);
+            self.probs.push(prob);
         }
     }
+}
+
+/// A read-only view of the audio clock's scored frames, taken under its lock.
+struct Frames<'a> {
+    peaks: &'a [f32],
+    probs: &'a [f32],
+    frame: usize,
+    offset_samples: usize,
+    window_frames: usize,
 }
 
 impl AudioClock {
@@ -118,7 +132,8 @@ impl AudioClock {
     pub fn attach_vad(&self, scorer: Box<dyn SpeechScorer>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.window.is_none() {
-            inner.window = Some(WindowVad::new(scorer));
+            let offset_samples = inner.samples;
+            inner.window = Some(WindowVad::new(scorer, offset_samples));
         }
     }
 
@@ -136,18 +151,18 @@ impl AudioClock {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).samples
     }
 
-    /// The raw input window: per-frame peaks and speech probabilities of the
-    /// last `WINDOW_SECS` seconds, oldest first, and the seconds per frame.
-    pub fn window(&self) -> (Vec<f32>, Vec<f32>, f64) {
+    /// Runs `f` with the total raw samples counted and the whole-recording
+    /// frame history, or `None` when the window VAD isn't attached.
+    fn with_frames<R>(&self, f: impl FnOnce(usize, Option<Frames<'_>>) -> R) -> R {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match inner.window.as_ref() {
-            Some(window) => (
-                window.peaks.iter().copied().collect(),
-                window.probs.iter().copied().collect(),
-                window.frame as f64 / 16_000.0,
-            ),
-            None => (Vec::new(), Vec::new(), 0.0),
-        }
+        let frames = inner.window.as_ref().map(|window| Frames {
+            peaks: &window.peaks,
+            probs: &window.probs,
+            frame: window.frame,
+            offset_samples: window.offset_samples,
+            window_frames: window.window_frames,
+        });
+        f(inner.samples, frames)
     }
 }
 
@@ -441,7 +456,7 @@ impl DebugReporter {
             VadBackend::Silero => "silero".to_string(),
             VadBackend::Earshot => "earshot".to_string(),
         };
-        apply_window(&mut event, &clock);
+        clock.with_frames(|samples, frames| apply_window(&mut event, frames.as_ref(), samples));
         Self::from_event(app, event, clock)
     }
 
@@ -450,7 +465,7 @@ impl DebugReporter {
     pub fn waiting(app: &AppHandle, session: u32, model_id: &str, clock: Arc<AudioClock>) -> Self {
         let mut event = blank_event(session, "waiting", "waiting for the model / engine…");
         event.model_id = model_id.to_string();
-        apply_window(&mut event, &clock);
+        clock.with_frames(|samples, frames| apply_window(&mut event, frames.as_ref(), samples));
         Self::from_event(app, event, clock)
     }
 
@@ -514,17 +529,19 @@ impl DebugReporter {
         });
     }
 
-    /// Real-time refresh from the audio delivery thread: advances the raw
-    /// audio clock and the raw input sliding window while the worker is busy
-    /// decoding, leaving the gated top timeline at its last value. Throttled
-    /// on its own clock, independent of [`tick`](Self::tick).
+    /// Real-time refresh from the audio delivery thread: advances the raw audio
+    /// clock, the raw input sliding window, and the speech-gated top timeline
+    /// and VAD state from the clock's own VAD, so the overlay keeps up while
+    /// the decode worker is busy with a chunk (the chunker only sees queued
+    /// audio once the worker drains it). Throttled on its own clock,
+    /// independent of [`tick`](Self::tick).
     pub fn audio_tick(&self) {
         self.update(|shared| {
             if shared.last_audio_emit.elapsed() < TICK_INTERVAL {
                 return false;
             }
             shared.last_audio_emit = Instant::now();
-            apply_window(&mut shared.event, &self.clock);
+            refresh_live(&mut shared.event, &self.clock);
             true
         });
     }
@@ -628,36 +645,91 @@ impl DebugReporter {
 
 /// Refreshes all chunker-derived fields together, so every snapshot (ticks
 /// and chunk state changes alike) has consistent counters, waveform and
-/// chunk positions on the speech-gated timeline.
+/// chunk positions on the speech-gated timeline. The timeline and VAD fields
+/// come from the audio clock's own VAD, which is always ahead of the chunker
+/// while the worker has frames queued behind a decoding chunk.
 fn refresh_chunker_view(
     event: &mut DecodeDebugEvent,
     chunker: &Chunker,
     stage: &str,
     clock: &AudioClock,
 ) {
-    apply_chunker(event, chunker, stage, clock);
-    apply_vad(event, chunker);
-    apply_view(event, chunker, clock);
+    let threshold = chunking::thresholds(chunker.profile()).vad_threshold;
+    clock.with_frames(|samples, frames| {
+        apply_chunker(event, chunker, stage, samples);
+        match frames {
+            Some(frames) => {
+                apply_vad(event, frames.probs, frames.frame, threshold);
+                apply_timeline(
+                    event,
+                    frames.peaks,
+                    frames.probs,
+                    frames.frame,
+                    frames.offset_samples,
+                    threshold,
+                    Some(chunker.cut_samples()),
+                );
+                apply_window(event, Some(&frames), samples);
+            }
+            None => {
+                // No live VAD attached (the debug overlay wasn't on when the
+                // recording started): fall back to the chunker's own frames.
+                apply_vad(event, chunker.probs(), chunker.frame_samples(), threshold);
+                apply_timeline(
+                    event,
+                    chunker.frame_peaks(),
+                    chunker.probs(),
+                    chunker.frame_samples(),
+                    0,
+                    threshold,
+                    Some(chunker.cut_samples()),
+                );
+                apply_window(event, None, samples);
+            }
+        }
+    });
 }
 
-fn apply_chunker(event: &mut DecodeDebugEvent, chunker: &Chunker, stage: &str, clock: &AudioClock) {
+/// Refreshes what the audio delivery thread can derive on its own while the
+/// decode worker is busy with a chunk: raw clock, raw window, and the gated
+/// top timeline and VAD state from the clock's VAD. The chunk cut position
+/// (`cut_secs`) is already final when it's made, so `pending_secs` grows live
+/// until the worker catches up and cuts again.
+fn refresh_live(event: &mut DecodeDebugEvent, clock: &AudioClock) {
+    let threshold = event.vad_threshold as f32;
+    clock.with_frames(|samples, frames| {
+        apply_window(event, frames.as_ref(), samples);
+        if let Some(frames) = frames {
+            apply_vad(event, frames.probs, frames.frame, threshold);
+            apply_timeline(
+                event,
+                frames.peaks,
+                frames.probs,
+                frames.frame,
+                frames.offset_samples,
+                threshold,
+                None,
+            );
+        }
+    });
+}
+
+fn apply_chunker(event: &mut DecodeDebugEvent, chunker: &Chunker, stage: &str, raw_samples: usize) {
     const RATE: f64 = 16_000.0;
     // The audio clock counts every raw frame the recorder delivered, so it
     // stays ahead of the chunker while frames queue behind a decoding chunk.
-    event.raw_recorded_secs = (clock.samples().max(chunker.samples())) as f64 / RATE;
+    event.raw_recorded_secs = raw_samples.max(chunker.samples()) as f64 / RATE;
     event.vad_loaded = chunker.vad_loaded();
     event.vad_failed = chunker.vad_failed();
     event.stage = stage.to_string();
     apply_thresholds(event, chunker.profile());
 }
 
-/// Fills the VAD fields from the chunker's per-frame speech probabilities:
-/// speech/silence totals, the trailing silence, and the pauses between speech
-/// segments (all raw audio time).
-fn apply_vad(event: &mut DecodeDebugEvent, chunker: &Chunker) {
+/// Fills the VAD fields from per-frame speech probabilities: speech/silence
+/// totals, the trailing silence, and the pauses between speech segments (all
+/// raw audio time, relative to `probs`).
+fn apply_vad(event: &mut DecodeDebugEvent, probs: &[f32], frame: usize, threshold: f32) {
     const RATE: f64 = 16_000.0;
-    let probs = chunker.probs();
-    let frame = chunker.frame_samples();
     if probs.is_empty() || frame == 0 {
         event.vad_state = "unknown".to_string();
         event.speech_secs = 0.0;
@@ -668,7 +740,6 @@ fn apply_vad(event: &mut DecodeDebugEvent, chunker: &Chunker) {
         return;
     }
     let frame_secs = frame as f64 / RATE;
-    let threshold = chunking::thresholds(chunker.profile()).vad_threshold;
     let speech_frames = probs.iter().filter(|&&p| p >= threshold).count();
     event.speech_secs = speech_frames as f64 * frame_secs;
     event.silence_secs = (probs.len() - speech_frames) as f64 * frame_secs;
@@ -696,14 +767,20 @@ fn apply_vad(event: &mut DecodeDebugEvent, chunker: &Chunker) {
 /// Builds the speech-gated top timeline: `recorded_secs` (speech seconds),
 /// the speech-only waveform, and every chunk / cut position mapped from raw
 /// audio time onto that gated timeline (pauses take zero space, so the
-/// playhead stops while the user is silent).
-fn apply_view(event: &mut DecodeDebugEvent, chunker: &Chunker, clock: &AudioClock) {
+/// playhead stops while the user is silent). `offset` is the raw sample index
+/// the first frame of `probs` covers. `cut_raw` is the chunker's last cut in
+/// raw samples, or `None` to keep the cut position already in the event.
+fn apply_timeline(
+    event: &mut DecodeDebugEvent,
+    peaks: &[f32],
+    probs: &[f32],
+    frame: usize,
+    offset: usize,
+    threshold: f32,
+    cut_raw: Option<usize>,
+) {
     const RATE: f64 = 16_000.0;
     event.bucket_secs = BUCKET_SECS;
-    apply_window(event, clock);
-    let probs = chunker.probs();
-    let peaks = chunker.frame_peaks();
-    let frame = chunker.frame_samples();
     if probs.is_empty() || frame == 0 || peaks.len() != probs.len() {
         event.recorded_secs = 0.0;
         event.scored_secs = 0.0;
@@ -712,7 +789,6 @@ fn apply_view(event: &mut DecodeDebugEvent, chunker: &Chunker, clock: &AudioCloc
         event.waveform.clear();
         return;
     }
-    let threshold = chunking::thresholds(chunker.profile()).vad_threshold;
 
     // prefix[f] = speech-gated samples in frames [0, f).
     let mut prefix = Vec::with_capacity(probs.len() + 1);
@@ -726,10 +802,11 @@ fn apply_view(event: &mut DecodeDebugEvent, chunker: &Chunker, clock: &AudioCloc
     }
     // Raw sample offset -> speech-gated sample offset (pauses collapse).
     let to_gated = |raw: usize| -> usize {
-        let f = (raw / frame).min(probs.len());
+        let rel = raw.saturating_sub(offset);
+        let f = (rel / frame).min(probs.len());
         let mut g = prefix[f];
         if f < probs.len() && probs[f] >= threshold {
-            g += raw - f * frame;
+            g += (rel - f * frame).min(frame);
         }
         g
     };
@@ -760,9 +837,10 @@ fn apply_view(event: &mut DecodeDebugEvent, chunker: &Chunker, clock: &AudioCloc
     event.recorded_secs = gated as f64 / RATE;
     event.scored_secs = gated as f64 / RATE;
 
-    let cut_gated = to_gated(chunker.cut_samples());
-    event.cut_secs = cut_gated as f64 / RATE;
-    event.pending_secs = gated.saturating_sub(cut_gated) as f64 / RATE;
+    if let Some(raw) = cut_raw {
+        event.cut_secs = to_gated(raw) as f64 / RATE;
+    }
+    event.pending_secs = (event.recorded_secs - event.cut_secs).max(0.0);
     for chunk in &mut event.chunks {
         let start = (chunk.start_secs * RATE).round() as usize;
         let end = (chunk.end_secs * RATE).round() as usize;
@@ -774,12 +852,21 @@ fn apply_view(event: &mut DecodeDebugEvent, chunker: &Chunker, clock: &AudioCloc
 /// The raw input sliding window: real-time peaks and VAD probabilities of the
 /// last `WINDOW_SECS` seconds, from the audio clock (advances even while the
 /// worker decodes a chunk, and includes silence and background noise).
-fn apply_window(event: &mut DecodeDebugEvent, clock: &AudioClock) {
+fn apply_window(event: &mut DecodeDebugEvent, frames: Option<&Frames>, raw_samples: usize) {
     const RATE: f64 = 16_000.0;
-    event.raw_recorded_secs = clock.samples() as f64 / RATE;
-    let (peaks, probs, bucket_secs) = clock.window();
-    event.window_waveform = peaks;
-    event.window_vad = probs;
-    event.window_bucket_secs = bucket_secs;
+    event.raw_recorded_secs = raw_samples as f64 / RATE;
     event.window_secs = WINDOW_SECS;
+    match frames {
+        Some(frames) => {
+            let start = frames.peaks.len().saturating_sub(frames.window_frames);
+            event.window_waveform = frames.peaks[start..].to_vec();
+            event.window_vad = frames.probs[start..].to_vec();
+            event.window_bucket_secs = frames.frame as f64 / RATE;
+        }
+        None => {
+            event.window_waveform.clear();
+            event.window_vad.clear();
+            event.window_bucket_secs = 0.0;
+        }
+    }
 }
