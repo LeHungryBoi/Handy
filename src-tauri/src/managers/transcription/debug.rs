@@ -700,26 +700,28 @@ fn apply_view(event: &mut DecodeDebugEvent, chunker: &Chunker, clock: &AudioCloc
         g
     };
 
-    // Speech-only waveform on the gated timeline: one peak per BUCKET_SECS of
-    // speech, from the peak of every speech frame.
-    let mut waveform = Vec::with_capacity(gated / BUCKET_SAMPLES + 1);
-    let mut bucket_peak = 0.0f32;
-    let mut bucket_samples = 0usize;
+    // Speech-only waveform on the gated timeline: bucket `i` covers exactly
+    // gated samples `[i * BUCKET_SAMPLES, (i + 1) * BUCKET_SAMPLES)`. Indexed
+    // by cumulative speech samples (never a rounded frame counter) so bucket
+    // positions can never drift away from `recorded_secs` as speech grows.
+    let mut waveform: Vec<f32> = Vec::with_capacity(gated / BUCKET_SAMPLES + 1);
+    let mut g_pos = 0usize;
     for (i, &prob) in probs.iter().enumerate() {
         if prob < threshold {
             continue;
         }
-        bucket_peak = bucket_peak.max(peaks[i]);
-        bucket_samples += frame;
-        if bucket_samples >= BUCKET_SAMPLES {
-            waveform.push(bucket_peak);
-            bucket_peak = 0.0;
-            bucket_samples = 0;
+        let idx = g_pos / BUCKET_SAMPLES;
+        g_pos += frame;
+        if idx >= waveform.len() {
+            waveform.resize(idx + 1, 0.0);
+        }
+        if peaks[i] > waveform[idx] {
+            waveform[idx] = peaks[i];
         }
     }
-    if bucket_samples > 0 {
-        waveform.push(bucket_peak);
-    }
+    // Cover the full speech timeline up to `recorded_secs` (tail bucket too).
+    let expected_buckets = gated.div_ceil(BUCKET_SAMPLES);
+    waveform.resize(expected_buckets, 0.0);
     event.waveform = waveform;
     event.recorded_secs = gated as f64 / RATE;
     event.scored_secs = gated as f64 / RATE;
