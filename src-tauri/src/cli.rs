@@ -70,9 +70,7 @@ pub struct CliArgs {
     pub bench_live: bool,
 
     /// Override the live chunking profile for --bench-live, as
-    /// TARGET,MAX,MIN seconds (default: the live profile the model gets in
-    /// the app — 4,7,1.5 for ordinary models, 10,15,10 for native long-form
-    /// models).
+    /// TARGET,MAX,MIN seconds (default: the built-in live profile, 4,7,1.5).
     #[arg(long, value_name = "TARGET,MAX,MIN")]
     pub chunk_secs: Option<String>,
 

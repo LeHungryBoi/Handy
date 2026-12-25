@@ -58,29 +58,6 @@ impl ChunkProfile {
         min_chunk: RATE * 3 / 2,
         eager: true,
     };
-    /// Live for models with native long-form support (Cohere, Whisper): they
-    /// are fast on bigger chunks, so fewer and longer chunks keep per-call
-    /// overhead low while still decoding during speech. No cut before 10 s;
-    /// after that the first confirmed pause cuts; 15 s is the hard cap. On the
-    /// 152 s benchmark clip: 14 pause-aligned chunks (10–14.9 s), 8.8 s total
-    /// decode (17.5× RT), ≈0.2 s release tail instead of the 7.4 s whole-clip
-    /// batch wait.
-    pub const LIVE_LONG: Self = Self {
-        target: 10 * RATE,
-        max_chunk: 15 * RATE,
-        min_chunk: 10 * RATE,
-        eager: true,
-    };
-
-    /// The live profile for a model: the long-chunk profile for models with
-    /// native long-form support, the aggressive short-chunk profile otherwise.
-    pub fn live_for(long_form: bool) -> Self {
-        if long_form {
-            Self::LIVE_LONG
-        } else {
-            Self::LIVE
-        }
-    }
 
     /// A live (eager) profile from user-facing seconds.
     pub fn from_secs(target: f64, max_chunk: f64, min_chunk: f64) -> Self {
@@ -280,9 +257,8 @@ pub type MakeScorer = Box<dyn Fn() -> Result<Box<dyn SpeechScorer>> + Send>;
 /// its cut is certain, so it can be decoded while the user is still
 /// speaking. With the same [`ChunkProfile`], a clip pushed all at once is cut
 /// exactly as it is live: the same scores and the same plan. Live decoding
-/// uses [`ChunkProfile::live_for`] (short chunks at the first pause, or the
-/// longer [`ChunkProfile::LIVE_LONG`] profile for native long-form models);
-/// batch decoding uses [`ChunkProfile::BATCH`].
+/// uses [`ChunkProfile::LIVE`] (short chunks at the first pause); batch
+/// decoding uses [`ChunkProfile::BATCH`].
 ///
 /// If the audio can't be scored (the VAD fails to load or to run), nothing
 /// more is cut and the rest is one chunk: chunking only places cuts, so the

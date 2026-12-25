@@ -441,12 +441,6 @@ impl DebugReporter {
             VadBackend::Silero => "silero".to_string(),
             VadBackend::Earshot => "earshot".to_string(),
         };
-        if mode == LiveDecode::Chunked {
-            apply_thresholds(
-                &mut event,
-                chunking::ChunkProfile::live_for(info.supports_long_form),
-            );
-        }
         apply_window(&mut event, &clock);
         Self::from_event(app, event, clock)
     }

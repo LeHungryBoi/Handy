@@ -603,13 +603,13 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
     if args.bench_live {
         let profile = match args.chunk_secs.as_deref() {
             Some(spec) => match crate::managers::transcription::parse_chunk_profile(spec) {
-                Ok(profile) => Some(profile),
+                Ok(profile) => profile,
                 Err(e) => {
                     eprintln!("error: --chunk-secs: {}", e);
                     return 2;
                 }
             },
-            None => None,
+            None => crate::audio_toolkit::chunking::ChunkProfile::LIVE,
         };
         let report = match tm.bench_live_chunked(&samples, &model_id, profile) {
             Ok(report) => report,

@@ -9,7 +9,7 @@ pub struct ModelTraits {
     /// Decodes audio incrementally as it is recorded.
     pub streaming: bool,
     /// Handles long audio itself in one run (whisper, cohere); batch stays a
-    /// single run, live uses the longer chunk profile.
+    /// single run, live chunking uses the same paused cuts as other models.
     pub long_form: bool,
 }
 
@@ -47,10 +47,9 @@ pub enum BatchDecode {
 }
 
 /// Streaming wins: a streaming model handles long audio itself. Otherwise,
-/// when long-form chunking is on, every non-streaming model decodes live in
-/// pause-cut chunks: short chunks for ordinary models, longer chunks for
-/// models with native long-form support (the profile is picked in `live.rs`
-/// from the model's traits). With chunking off, nothing decodes live.
+/// when long-form chunking is on, every non-streaming model — including
+/// native long-form ones — decodes live in pause-cut chunks with the
+/// aggressive `LIVE` profile. With chunking off, nothing decodes live.
 pub fn live_decode(model: ModelTraits, long_form_chunking: bool) -> LiveDecode {
     if model.streaming {
         LiveDecode::Stream
