@@ -112,10 +112,14 @@ impl AudioClock {
         inner.window = None;
     }
 
-    /// Attaches the real-time VAD used by the raw input window.
+    /// Attaches the real-time VAD used by the raw input window. Never replaces
+    /// one already running, so the window keeps its pre-load history across the
+    /// handoff to the live decode session.
     pub fn attach_vad(&self, scorer: Box<dyn SpeechScorer>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.window = Some(WindowVad::new(scorer));
+        if inner.window.is_none() {
+            inner.window = Some(WindowVad::new(scorer));
+        }
     }
 
     /// Counts a raw frame and feeds it to the window's VAD, if attached.
@@ -159,7 +163,7 @@ pub struct ChunkDebugInfo {
     /// track and the chunk list show, so they line up with `recorded_secs`.
     pub gated_start_secs: f64,
     pub gated_end_secs: f64,
-    /// "decoding" | "done" | "failed"
+    /// "decoding" | "done" | "failed" | "planned" (monitor-only cut preview)
     pub state: String,
     pub elapsed_ms: Option<u32>,
     pub realtime_factor: Option<f64>,
@@ -350,18 +354,6 @@ fn on_off(value: bool) -> &'static str {
     }
 }
 
-/// Emitted as soon as the stream worker starts, before it waits for a model
-/// load, so the debug panel can say what it is waiting on.
-pub fn emit_waiting(app: &AppHandle, session: u32) {
-    if !debug_enabled(app) {
-        return;
-    }
-    emit(
-        app,
-        &blank_event(session, "waiting", "waiting for the model / engine…"),
-    );
-}
-
 /// Emitted when no transcribe-cpp model is loaded, so nothing decodes live.
 pub fn emit_no_model(app: &AppHandle, session: u32, model_id: &str) {
     if !debug_enabled(app) {
@@ -449,14 +441,25 @@ impl DebugReporter {
             VadBackend::Silero => "silero".to_string(),
             VadBackend::Earshot => "earshot".to_string(),
         };
+        apply_window(&mut event, &clock);
+        Self::from_event(app, event, clock)
+    }
+
+    /// Reporter for the pre-load wait: `mode` stays `"waiting"` while the
+    /// audio thread's `audio_tick` keeps the raw input window live.
+    pub fn waiting(app: &AppHandle, session: u32, model_id: &str, clock: Arc<AudioClock>) -> Self {
+        let mut event = blank_event(session, "waiting", "waiting for the model / engine…");
+        event.model_id = model_id.to_string();
+        apply_window(&mut event, &clock);
+        Self::from_event(app, event, clock)
+    }
+
+    fn from_event(app: &AppHandle, event: DecodeDebugEvent, clock: Arc<AudioClock>) -> Self {
         let now = Instant::now();
         Self {
             app: app.clone(),
             shared: Arc::new(Mutex::new(Shared {
-                enabled: matches!(
-                    settings.overlay_style,
-                    OverlayStyle::Debug | OverlayStyle::DebugMinimal
-                ),
+                enabled: debug_enabled(app),
                 event,
                 started: now,
                 last_tick_emit: now - TICK_INTERVAL,
@@ -490,11 +493,8 @@ impl DebugReporter {
         if !mutate(&mut shared) {
             return;
         }
-        shared.event.session_elapsed_ms = shared
-            .started
-            .elapsed()
-            .as_millis()
-            .min(u32::MAX as u128) as u32;
+        shared.event.session_elapsed_ms =
+            shared.started.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let event = shared.event.clone();
         drop(shared);
         emit(&self.app, &event);
@@ -548,7 +548,36 @@ impl DebugReporter {
         });
     }
 
-    pub fn chunk_done(&self, chunker: &Chunker, index: u32, elapsed: Duration, audio_secs: f64, chars: usize) {
+    /// Records a segment cut made by the monitor-only chunker (batch-only
+    /// decode mode): shown on the top timeline as a planned cut preview, with
+    /// no model decode attached to it.
+    pub fn chunk_planned(&self, chunker: &Chunker, index: u32, start_secs: f64, end_secs: f64) {
+        self.update(|shared| {
+            shared.event.chunks.push(ChunkDebugInfo {
+                index,
+                start_secs,
+                end_secs,
+                gated_start_secs: 0.0,
+                gated_end_secs: 0.0,
+                state: "planned".to_string(),
+                elapsed_ms: None,
+                realtime_factor: None,
+                chars: None,
+                error: None,
+            });
+            refresh_chunker_view(&mut shared.event, chunker, "recording", &self.clock);
+            true
+        });
+    }
+
+    pub fn chunk_done(
+        &self,
+        chunker: &Chunker,
+        index: u32,
+        elapsed: Duration,
+        audio_secs: f64,
+        chars: usize,
+    ) {
         self.update(|shared| {
             let elapsed_secs = elapsed.as_secs_f64().max(1e-6);
             if let Some(chunk) = shared.event.chunks.iter_mut().find(|c| c.index == index) {

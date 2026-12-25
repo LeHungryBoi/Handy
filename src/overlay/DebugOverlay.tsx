@@ -1,4 +1,5 @@
 import React from "react";
+import { useTranslation } from "react-i18next";
 import type { ChunkDebugInfo, DecodeDebugEvent } from "@/bindings";
 
 interface DebugOverlayProps {
@@ -193,8 +194,7 @@ const RawWindow: React.FC<{ debug: DecodeDebugEvent; minimal?: boolean }> = ({
       {!minimal && (
         <div className="dbg-raw-cap">
           <span className="dbg-raw-title">
-            RAW INPUT · LAST {(debug.window_secs || 0).toFixed(0)}S · VAD
-            ON/OFF
+            RAW INPUT · LAST {(debug.window_secs || 0).toFixed(0)}S · VAD ON/OFF
           </span>
           <span className="dbg-grow" />
           <span className="dbg-raw-time">
@@ -373,25 +373,27 @@ const DebugProgress: React.FC<DebugProgressProps> = ({
 
       {minimal && (
         <div className="dbg-decode">
-          {chunks.map((c) => {
-            const dur = Math.max(0, c.gated_end_secs - c.gated_start_secs);
-            // Decode cost as a fraction of the chunk's own width: a bar that
-            // reaches the chunk's right edge = exactly real-time; shorter =
-            // faster than real-time. Titles carry the exact numbers.
-            const ratio =
-              dur > 0 ? Math.min(1, (c.elapsed_ms ?? 0) / 1000 / dur) : 0;
-            return (
-              <div
-                key={`d-${c.index}`}
-                className={`dbg-dbar ${c.state}`}
-                style={{
-                  left: pct(c.gated_start_secs, span),
-                  width: pct(Math.max(0.004, dur * ratio), span),
-                }}
-                title={chunkTitle(c)}
-              />
-            );
-          })}
+          {chunks
+            .filter((c) => c.state !== "planned")
+            .map((c) => {
+              const dur = Math.max(0, c.gated_end_secs - c.gated_start_secs);
+              // Decode cost as a fraction of the chunk's own width: a bar that
+              // reaches the chunk's right edge = exactly real-time; shorter =
+              // faster than real-time. Titles carry the exact numbers.
+              const ratio =
+                dur > 0 ? Math.min(1, (c.elapsed_ms ?? 0) / 1000 / dur) : 0;
+              return (
+                <div
+                  key={`d-${c.index}`}
+                  className={`dbg-dbar ${c.state}`}
+                  style={{
+                    left: pct(c.gated_start_secs, span),
+                    width: pct(Math.max(0.004, dur * ratio), span),
+                  }}
+                  title={chunkTitle(c)}
+                />
+              );
+            })}
         </div>
       )}
 
@@ -460,7 +462,9 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
   onCancel,
   variant = "detailed",
 }) => {
+  const { t } = useTranslation();
   const minimal = variant === "minimal";
+  const loadingText = t("overlay.loadingModel");
   const mode = debug?.mode ?? "waiting";
   const chunks = debug?.chunks ?? [];
   const decoding = chunks.find((c) => c.state === "decoding");
@@ -469,7 +473,12 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
 
   let pendingHint = "";
   if (debug) {
-    if (debug.vad_failed) {
+    if (mode === "none") {
+      pendingHint =
+        debug.stage === "finalizing"
+          ? "transcribing batch…"
+          : "batch after stop — cut preview, decoded together on release";
+    } else if (debug.vad_failed) {
       pendingHint = "VAD failed — the rest is decoded as one piece";
     } else if (debug.pending_secs < debug.min_chunk_secs) {
       pendingHint = `chunk ${fmtSecs(debug.pending_secs)} — cuts at a pause once it reaches min ${fmtSecs(debug.min_chunk_secs)} (or hard cut at max ${fmtSecs(debug.max_chunk_secs)})`;
@@ -542,10 +551,7 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
 
         {!debug && (
           <>
-            <DebugProgressPlaceholder
-              label="no audio yet"
-              variant={variant}
-            />
+            <DebugProgressPlaceholder label="no audio yet" variant={variant} />
             {!minimal && (
               <div className="dbg-note">waiting for the decode plan…</div>
             )}
@@ -558,24 +564,16 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
 
             {mode === "waiting" && (
               <>
+                <div className="dbg-loading">
+                  <span className="sspinner" />
+                  <span>{loadingText}</span>
+                </div>
                 <DebugProgressPlaceholder
-                  label="no audio yet"
+                  label={loadingText}
                   variant={variant}
                 />
-                {!minimal && (
-                  <div className="dbg-note">
-                    Waiting for the model / engine to report its capabilities…
-                  </div>
-                )}
+                <RawWindow debug={debug} minimal={minimal} />
               </>
-            )}
-
-            {mode === "none" && (
-              <div className="dbg-note">
-                {minimal
-                  ? "no live decode — batch after you stop"
-                  : "NO LIVE DECODE — nothing is transcribed while you speak. The whole recording is decoded in one batch run after you stop. (Chunking only happens in batch when long_form_chunking is ON and the model is neither streaming nor long_form.)"}
-              </div>
             )}
 
             {mode === "stream" && debug.stream && minimal && (
@@ -615,7 +613,7 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
               </div>
             )}
 
-            {mode === "chunked" && (
+            {(mode === "chunked" || mode === "none") && (
               <>
                 <DebugProgress
                   debug={debug}
@@ -624,115 +622,143 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
                 />
                 <RawWindow debug={debug} minimal={minimal} />
 
-                {!minimal && (
-                <>
-                <div className="dbg-section">
-                  <div className="dbg-row">
-                    <span className="dbg-k">THRESHOLDS</span>
-                    <span>
-                      target {fmtSecs(debug.target_secs)} · max{" "}
-                      {fmtSecs(debug.max_chunk_secs)} · min{" "}
-                      {fmtSecs(debug.min_chunk_secs)} · cuts at the first
-                      confirmed pause once ≥ min (a long pause cuts earlier);
-                      no pause → hard cut at max{" "}
-                      {fmtSecs(debug.cut_threshold_secs)}
-                    </span>
-                  </div>
-                  <div className="dbg-row">
-                    <span className="dbg-k">VAD</span>
-                    <span>
-                      now:{" "}
-                      <span className={`dbg-vad-now ${now?.cls ?? "idle"}`}>
-                        {now?.label ?? "waiting for audio"}
-                      </span>{" "}
-                      · speech {fmtSecs(debug.speech_secs)} ({pcts?.speech ?? 0}
-                      %) · silence {fmtSecs(debug.silence_secs)} · pauses{" "}
-                      {debug.pause_count} (last{" "}
-                      {fmtSecs2(debug.last_pause_secs)})
-                      <span className="dbg-sub">
-                        ≥ {debug.vad_threshold.toFixed(2)} speech / &lt;{" "}
-                        {debug.vad_neg_threshold.toFixed(2)} silence · speech ≥{" "}
-                        {debug.min_speech_ms.toFixed(0)}ms · silence ≥{" "}
-                        {debug.min_silence_ms.toFixed(0)}ms · pad{" "}
-                        {debug.speech_pad_ms.toFixed(0)}ms · backend{" "}
-                        {debug.vad_backend || "?"}
-                      </span>
-                    </span>
-                  </div>
-                  <div className="dbg-row">
-                    <span className="dbg-k">AUDIO</span>
-                    <span>
-                      recorded (speech) {fmtSecs(debug.recorded_secs)} · raw{" "}
-                      {fmtSecs(debug.raw_recorded_secs)} · cut{" "}
-                      {fmtSecs(debug.cut_secs)} · pending{" "}
-                      {fmtSecs(debug.pending_secs)} · VAD{" "}
-                      {debug.vad_failed
-                        ? "FAILED"
-                        : debug.vad_loaded
-                          ? "loaded"
-                          : "not loaded yet"}
-                    </span>
-                  </div>
-                  <div className="dbg-row">
-                    <span className="dbg-k">PARALLEL</span>
-                    <span className={decoding ? "dbg-busy" : undefined}>
-                      NO — one worker decodes chunks one at a time
-                      {decoding
-                        ? ` · worker busy with #${decoding.index}: incoming audio queues, it is not decoded in parallel`
-                        : " · while a chunk decodes, new audio waits in the queue"}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="dbg-chunks">
-                  {chunks.length === 0 && (
-                    <div className="dbg-empty">
-                      no chunks cut yet — the first cut lands at a pause once
-                      the chunk reaches min {fmtSecs(debug.min_chunk_secs)}
+                {mode === "none" &&
+                  (debug.stage === "finalizing" ? (
+                    <div className="dbg-loading">
+                      <span className="sspinner" />
+                      <span>{t("overlay.transcribing")}</span>
                     </div>
-                  )}
-                  {chunks.map((c) => (
-                    <div key={c.index} className={`dbg-chunk ${c.state}`}>
-                      <span className="dbg-cidx">#{c.index}</span>
-                      <span className="dbg-crange">
-                        {fmtSecs(c.gated_start_secs)} –{" "}
-                        {fmtSecs(c.gated_end_secs)}
-                      </span>
-                      <span className="dbg-cdur">
-                        (
-                        {fmtSecs(
-                          Math.max(0, c.gated_end_secs - c.gated_start_secs),
-                        )}
-                        )
-                      </span>
-                      <span className={`dbg-cstate ${c.state}`}>
-                        {c.state === "decoding"
-                          ? "DECODING…"
-                          : c.state.toUpperCase()}
-                      </span>
-                      <span className="dbg-cmeta">
-                        {c.state === "done" &&
-                          `${c.elapsed_ms ?? 0}ms · ${(
-                            c.realtime_factor ?? 0
-                          ).toFixed(1)}x RT · ${c.chars ?? 0} chars`}
-                        {c.state === "failed" && (c.error ?? "failed")}
-                        {c.state === "decoding" && "worker busy…"}
-                      </span>
+                  ) : (
+                    <div className="dbg-status">
+                      {minimal
+                        ? "batch after stop · live segment preview"
+                        : "NO LIVE DECODE — batch transcription runs after you stop. Both timelines above are live; segment cuts are a preview of how the audio is split."}
                     </div>
                   ))}
-                  <div className="dbg-chunk pending">
-                    <span className="dbg-cidx">…</span>
-                    <span className="dbg-crange">
-                      {fmtSecs(debug.cut_secs)} – {fmtSecs(debug.recorded_secs)}
-                    </span>
-                    <span className="dbg-cdur">
-                      ({fmtSecs(debug.pending_secs)})
-                    </span>
-                    <span className="dbg-cstate">PENDING</span>
-                    <span className="dbg-cmeta">{pendingHint}</span>
-                  </div>
-                </div>
-                </>
+
+                {!minimal && (
+                  <>
+                    <div className="dbg-section">
+                      <div className="dbg-row">
+                        <span className="dbg-k">THRESHOLDS</span>
+                        <span>
+                          target {fmtSecs(debug.target_secs)} · max{" "}
+                          {fmtSecs(debug.max_chunk_secs)} · min{" "}
+                          {fmtSecs(debug.min_chunk_secs)} · cuts at the first
+                          confirmed pause once ≥ min (a long pause cuts
+                          earlier); no pause → hard cut at max{" "}
+                          {fmtSecs(debug.cut_threshold_secs)}
+                        </span>
+                      </div>
+                      <div className="dbg-row">
+                        <span className="dbg-k">VAD</span>
+                        <span>
+                          now:{" "}
+                          <span className={`dbg-vad-now ${now?.cls ?? "idle"}`}>
+                            {now?.label ?? "waiting for audio"}
+                          </span>{" "}
+                          · speech {fmtSecs(debug.speech_secs)} (
+                          {pcts?.speech ?? 0}
+                          %) · silence {fmtSecs(debug.silence_secs)} · pauses{" "}
+                          {debug.pause_count} (last{" "}
+                          {fmtSecs2(debug.last_pause_secs)})
+                          <span className="dbg-sub">
+                            ≥ {debug.vad_threshold.toFixed(2)} speech / &lt;{" "}
+                            {debug.vad_neg_threshold.toFixed(2)} silence ·
+                            speech ≥ {debug.min_speech_ms.toFixed(0)}ms ·
+                            silence ≥ {debug.min_silence_ms.toFixed(0)}ms · pad{" "}
+                            {debug.speech_pad_ms.toFixed(0)}ms · backend{" "}
+                            {debug.vad_backend || "?"}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="dbg-row">
+                        <span className="dbg-k">AUDIO</span>
+                        <span>
+                          recorded (speech) {fmtSecs(debug.recorded_secs)} · raw{" "}
+                          {fmtSecs(debug.raw_recorded_secs)} · cut{" "}
+                          {fmtSecs(debug.cut_secs)} · pending{" "}
+                          {fmtSecs(debug.pending_secs)} · VAD{" "}
+                          {debug.vad_failed
+                            ? "FAILED"
+                            : debug.vad_loaded
+                              ? "loaded"
+                              : "not loaded yet"}
+                        </span>
+                      </div>
+                      <div className="dbg-row">
+                        <span className="dbg-k">DECODE</span>
+                        {mode === "none" ? (
+                          <span>
+                            batch after stop — nothing is sent to the model
+                            while recording
+                          </span>
+                        ) : (
+                          <span className={decoding ? "dbg-busy" : undefined}>
+                            NO — one worker decodes chunks one at a time
+                            {decoding
+                              ? ` · worker busy with #${decoding.index}: incoming audio queues, it is not decoded in parallel`
+                              : " · while a chunk decodes, new audio waits in the queue"}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="dbg-chunks">
+                      {chunks.length === 0 && (
+                        <div className="dbg-empty">
+                          no chunks cut yet — the first cut lands at a pause
+                          once the chunk reaches min{" "}
+                          {fmtSecs(debug.min_chunk_secs)}
+                        </div>
+                      )}
+                      {chunks.map((c) => (
+                        <div key={c.index} className={`dbg-chunk ${c.state}`}>
+                          <span className="dbg-cidx">#{c.index}</span>
+                          <span className="dbg-crange">
+                            {fmtSecs(c.gated_start_secs)} –{" "}
+                            {fmtSecs(c.gated_end_secs)}
+                          </span>
+                          <span className="dbg-cdur">
+                            (
+                            {fmtSecs(
+                              Math.max(
+                                0,
+                                c.gated_end_secs - c.gated_start_secs,
+                              ),
+                            )}
+                            )
+                          </span>
+                          <span className={`dbg-cstate ${c.state}`}>
+                            {c.state === "decoding"
+                              ? "DECODING…"
+                              : c.state.toUpperCase()}
+                          </span>
+                          <span className="dbg-cmeta">
+                            {c.state === "done" &&
+                              `${c.elapsed_ms ?? 0}ms · ${(
+                                c.realtime_factor ?? 0
+                              ).toFixed(1)}x RT · ${c.chars ?? 0} chars`}
+                            {c.state === "failed" && (c.error ?? "failed")}
+                            {c.state === "decoding" && "worker busy…"}
+                            {c.state === "planned" && "segment cut preview"}
+                          </span>
+                        </div>
+                      ))}
+                      <div className="dbg-chunk pending">
+                        <span className="dbg-cidx">…</span>
+                        <span className="dbg-crange">
+                          {fmtSecs(debug.cut_secs)} –{" "}
+                          {fmtSecs(debug.recorded_secs)}
+                        </span>
+                        <span className="dbg-cdur">
+                          ({fmtSecs(debug.pending_secs)})
+                        </span>
+                        <span className="dbg-cstate">PENDING</span>
+                        <span className="dbg-cmeta">{pendingHint}</span>
+                      </div>
+                    </div>
+                  </>
                 )}
               </>
             )}
