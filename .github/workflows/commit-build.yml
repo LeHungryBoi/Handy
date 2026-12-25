@@ -40,18 +40,31 @@ jobs:
             -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
           git config --system core.longpaths true
 
-      # sponsor-images/com2.png is a reserved DOS device name (COM2), so a full
-      # checkout fails on Windows NTFS. The images are only for the README, so
-      # skip that directory the same way the local clone does.
+      # sponsor-images/com2.png is a reserved DOS device name (COM2) that cannot
+      # exist on Windows NTFS, so actions/checkout dies with
+      # "invalid path 'sponsor-images/com2.png'". Allow the entry in the index
+      # (core.protectNTFS=false) and keep that README-only directory out of the
+      # worktree with the same sparse patterns as the local clone.
       - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-          fetch-depth: 0
-          sparse-checkout: |
-            /*
-            !/sponsor-images/
-          sparse-checkout-cone-mode: false
+        shell: pwsh
+        env:
+          CHECKOUT_REF: ${{ inputs.ref || github.sha }}
+        run: |
+          git init -q .
+          git remote add origin "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY.git"
+          git config core.longpaths true
+          git config core.protectNTFS false
+          git config core.sparseCheckout true
+          git config core.sparseCheckoutCone false
+          Set-Content -Path .git/info/sparse-checkout -Value "/*`n!/sponsor-images/"
+          git fetch -q --no-tags --depth 1 origin $env:CHECKOUT_REF
+          if ($LASTEXITCODE -ne 0) {
+            git fetch -q --no-tags origin $env:CHECKOUT_REF
+            if ($LASTEXITCODE -ne 0) { throw "git fetch failed for $env:CHECKOUT_REF" }
+          }
+          git checkout -q --force FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+          git log -1 --format="Checked out %H %s"
 
       - name: Collect build info
         id: info
