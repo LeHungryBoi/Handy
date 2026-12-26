@@ -657,7 +657,7 @@ fn default_long_form_chunking() -> bool {
 }
 
 fn default_live_chunk_pause_secs() -> f64 {
-    1.5
+    1.0
 }
 
 fn default_live_chunk_target_secs() -> f64 {
@@ -677,6 +677,9 @@ pub const LIVE_CHUNK_PAUSE_SECS: std::ops::RangeInclusive<f64> = 0.3..=3.0;
 pub const LIVE_CHUNK_TARGET_SECS: std::ops::RangeInclusive<f64> = 2.0..=15.0;
 pub const LIVE_CHUNK_MAX_SECS: std::ops::RangeInclusive<f64> = 4.0..=25.0;
 pub const LIVE_CHUNK_MIN_SECS: std::ops::RangeInclusive<f64> = 1.0..=5.0;
+/// Hard ceiling (seconds) above a long-form model's soft live chunk length:
+/// cutting waits for natural pauses between `max_chunk` and this ceiling.
+pub const LIVE_LONG_FORM_HARD_CAP_SECS: f64 = 40.0;
 
 fn default_language_detection_window_secs() -> u32 {
     5
@@ -1173,6 +1176,23 @@ impl AppSettings {
         let max = clamp(self.live_chunk_max_secs, LIVE_CHUNK_MAX_SECS).max(target);
         let pause = clamp(self.live_chunk_pause_secs, LIVE_CHUNK_PAUSE_SECS);
         crate::audio_toolkit::chunking::ChunkProfile::from_secs(target, max, min).with_pause(pause)
+    }
+
+    /// Live profile for a model's traits. Native long-form models get a soft
+    /// `max_chunk` (past it, cuts wait for a natural pause rather than cutting
+    /// mid-phrase) bounded by the `LIVE_LONG_FORM_HARD_CAP_SECS` hard ceiling;
+    /// other models keep `max_chunk` as a hard cap. The model engine's own
+    /// internal long-form limits still apply to every decoded chunk.
+    pub fn live_chunk_profile_for_model(
+        &self,
+        long_form: bool,
+    ) -> crate::audio_toolkit::chunking::ChunkProfile {
+        let profile = self.live_chunk_profile();
+        if long_form {
+            profile.with_soft_max(LIVE_LONG_FORM_HARD_CAP_SECS)
+        } else {
+            profile
+        }
     }
 
     pub fn active_post_process_provider(&self) -> Option<&PostProcessProvider> {
@@ -1784,9 +1804,27 @@ mod tests {
         assert_eq!(profile.target, 12 * RATE);
         assert_eq!(profile.max_chunk, 25 * RATE);
         assert_eq!(profile.min_chunk, 5 * RATE / 2);
-        assert_eq!(profile.pause, 3 * RATE / 2);
+        assert_eq!(profile.pause, RATE);
         assert_eq!(profile.hard_cut_lookback, 3 * RATE);
         assert!(profile.eager);
+        assert!(!profile.soft_max);
+
+        // Native long-form models get a soft `max_chunk` with the 40 s hard
+        // ceiling; other models keep the hard cap at `max_chunk`.
+        let long_form_profile = defaults.live_chunk_profile_for_model(true);
+        assert!(long_form_profile.soft_max);
+        assert_eq!(long_form_profile.max_chunk, 25 * RATE);
+        assert_eq!(long_form_profile.hard_ceiling(), 40 * RATE);
+        assert_eq!(long_form_profile.min_chunk, 5 * RATE / 2);
+        assert_eq!(long_form_profile.pause, RATE);
+        let other_profile = defaults.live_chunk_profile_for_model(false);
+        assert!(!other_profile.soft_max);
+        assert_eq!(other_profile.hard_ceiling(), 25 * RATE);
+        // Hard ceiling never drops below a larger soft cap.
+        assert_eq!(
+            profile.with_soft_max(10.0).hard_ceiling(),
+            profile.max_chunk
+        );
 
         let mut settings = defaults;
         settings.live_chunk_min_secs = 9.0;

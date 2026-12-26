@@ -26,8 +26,18 @@ const RATE: usize = constants::WHISPER_SAMPLE_RATE as usize;
 pub struct ChunkProfile {
     /// Preferred chunk length: pauses near it score best.
     pub target: usize,
-    /// No chunk is longer than this unless the audio runs out first.
+    /// Live upper limit: a hard cap unless `soft_max` is set, in which case it
+    /// is a soft cap and cutting past it waits for a natural pause. Also the
+    /// hard fallback length when `soft_max` is false.
     pub max_chunk: usize,
+    /// Soft-cap ceiling in samples (used only when `soft_max` is true): past
+    /// `max_chunk` a live chunk waits for a natural pause until this length,
+    /// where the hard-cut fallback still bounds chunk size. Always at least
+    /// `max_chunk` via [`ChunkProfile::hard_ceiling`].
+    pub hard_max_chunk: usize,
+    /// When true, `max_chunk` is a soft cap (cut at the next natural pause
+    /// once past it) and `hard_ceiling()` is the hard fallback length.
+    pub soft_max: bool,
     /// No chunk is cut shorter than this (unless the audio runs out).
     pub min_chunk: usize,
     /// Minimum confirmed pause that cuts a live chunk, in samples. Ignored by
@@ -50,22 +60,24 @@ impl ChunkProfile {
     pub const BATCH: Self = Self {
         target: 30 * RATE,
         max_chunk: 40 * RATE,
+        hard_max_chunk: 40 * RATE,
+        soft_max: false,
         min_chunk: 5 * RATE,
         pause: 0,
         hard_cut_lookback: 0,
         eager: false,
     };
-    /// Live: cut at the first long pause (1.5 s) once the chunk is at least
-    /// `min_chunk` (2.5 s), otherwise cut near `max_chunk` (25 s), snapping up
-    /// to `hard_cut_lookback` (3 s) back to a short pause or quiet frame. Long
-    /// chunks keep native long-form models (e.g. Cohere) close to whole-clip
-    /// accuracy, while pause/quiet cuts and the trailing-silence check avoid
-    /// mid-word cuts and tiny silence-only tails ("Thank you."). Over 92 user
-    /// recordings: 0.39% WER against whole-clip decode (vs 2.67% at 6/10/2.5),
-    /// 0 "Thank you." tails, ~0.66 s mean release-to-text.
+    /// Live (hard-cap base): cut at the first long pause (1.0 s) once the chunk
+    /// is at least `min_chunk` (2.5 s), otherwise cut near `max_chunk` (25 s),
+    /// snapping up to `hard_cut_lookback` (3 s) back to a short pause or quiet
+    /// frame. Native long-form models switch to a soft `max_chunk` via
+    /// [`ChunkProfile::with_soft_max`] so their upper limit never chops a
+    /// phrase that has not paused.
     pub const LIVE: Self = Self {
         target: 12 * RATE,
         max_chunk: 25 * RATE,
+        hard_max_chunk: 25 * RATE,
+        soft_max: false,
         min_chunk: RATE * 5 / 2,
         pause: EAGER_PAUSE_SAMPLES,
         hard_cut_lookback: EAGER_HARD_CUT_LOOKBACK_SAMPLES,
@@ -75,9 +87,12 @@ impl ChunkProfile {
     /// A live (eager) profile from user-facing seconds.
     pub fn from_secs(target: f64, max_chunk: f64, min_chunk: f64) -> Self {
         let to_samples = |secs: f64| (secs * RATE as f64).round() as usize;
+        let max_chunk = to_samples(max_chunk);
         Self {
             target: to_samples(target),
-            max_chunk: to_samples(max_chunk),
+            max_chunk,
+            hard_max_chunk: max_chunk,
+            soft_max: false,
             min_chunk: to_samples(min_chunk),
             pause: EAGER_PAUSE_SAMPLES,
             hard_cut_lookback: EAGER_HARD_CUT_LOOKBACK_SAMPLES,
@@ -91,8 +106,28 @@ impl ChunkProfile {
         self
     }
 
+    /// Makes `max_chunk` a soft cap for live cuts: once past it, the chunk
+    /// waits for the next natural pause (`SOFT_CAP_PAUSE_SAMPLES`) rather than
+    /// cutting mid-phrase, and only falls back to a hard cut at
+    /// `hard_max_secs` (never below `max_chunk`).
+    pub fn with_soft_max(mut self, hard_max_secs: f64) -> Self {
+        self.soft_max = true;
+        self.hard_max_chunk = (hard_max_secs.max(0.0) * RATE as f64).round() as usize;
+        self
+    }
+
+    /// The hard length ceiling for this profile (`hard_max_chunk` when
+    /// `soft_max`, `max_chunk` otherwise), never below `max_chunk`.
+    pub fn hard_ceiling(&self) -> usize {
+        if self.soft_max {
+            self.hard_max_chunk.max(self.max_chunk)
+        } else {
+            self.max_chunk
+        }
+    }
+
     /// The same profile with a different hard-cut lookback window (0 disables
-    /// lookback and hard-cuts at exactly `max_chunk`).
+    /// lookback and hard-cuts at exactly the ceiling).
     pub fn with_hard_cut_lookback(mut self, secs: f64) -> Self {
         self.hard_cut_lookback = (secs.max(0.0) * RATE as f64).round() as usize;
         self
@@ -106,9 +141,12 @@ const MIN_SPEECH_SAMPLES: usize = 250 * RATE / 1000;
 const MIN_SILENCE_SAMPLES: usize = 100 * RATE / 1000;
 const SPEECH_PAD_SAMPLES: usize = 30 * RATE / 1000;
 /// Live eager cuts: a pause at least this long cuts a chunk, before it
-/// reaches the profile's `max_chunk`. A full second and a half of silence,
-/// so a brief breath or thinking pause mid-sentence does not split the chunk.
-const EAGER_PAUSE_SAMPLES: usize = 1500 * RATE / 1000;
+/// reaches the profile's `max_chunk`. A full second of silence, so a brief
+/// breath does not split the chunk.
+const EAGER_PAUSE_SAMPLES: usize = 1000 * RATE / 1000;
+/// Past `max_chunk` on a soft-capped profile, a VAD pause (after speech
+/// padding) of at least this length cuts at its midpoint.
+const SOFT_CAP_PAUSE_SAMPLES: usize = 400 * RATE / 1000;
 /// Window before `max_chunk` in which an eager hard cut looks for a pause (or
 /// the quietest frame) rather than cutting mid-word.
 const EAGER_HARD_CUT_LOOKBACK_SAMPLES: usize = 3 * RATE;
@@ -454,11 +492,13 @@ impl Chunker {
 
     /// Live cuts: score every frame as it arrives, so the VAD view and the
     /// pause tracking are real-time, and cut at the first confirmed pause of
-    /// the profile's `pause` once the pending chunk is at least `min_chunk`,
-    /// or near `max_chunk` when no long pause comes (snapping back within
-    /// `hard_cut_lookback` to a short pause or quiet frame). A pause cut fires
-    /// as soon as the VAD confirms it, so the chunk decodes while the user is
-    /// still quiet instead of waiting for speech to resume.
+    /// the profile's `pause` once the pending chunk is at least `min_chunk`.
+    /// Past `max_chunk` when no `pause` cut fired: a hard-cap profile cuts near
+    /// `max_chunk` (snapping back within `hard_cut_lookback` to a short pause or
+    /// quiet frame); a soft-cap profile instead waits for a natural pause of
+    /// `SOFT_CAP_PAUSE_SAMPLES` and only hard-cuts at `hard_ceiling()`. A pause
+    /// cut fires as soon as the VAD confirms it, so the chunk decodes while the
+    /// user is still quiet instead of waiting for speech to resume.
     fn push_eager(&mut self) -> Vec<Vec<f32>> {
         let mut chunks = Vec::new();
         loop {
@@ -476,6 +516,7 @@ impl Chunker {
             let pending = scored - self.start;
             let min = self.profile.min_chunk;
             let max = self.profile.max_chunk;
+            let hard_ceiling = self.profile.hard_ceiling();
             // The trailing pause of the CURRENT pending chunk: audio since its
             // last speech segment ended. A segment ending before `self.start`
             // (or none at all, e.g. pure leading silence or a <250ms blip that
@@ -493,11 +534,21 @@ impl Chunker {
                 (gap >= self.profile.pause && pending >= min)
                     .then(|| (end + gap / 2).max(self.start + min).min(scored))
             });
-            let cut = match pause_cut {
+            let soft_cap_cut = if self.profile.soft_max && pending >= max && speech_end.is_some() {
+                self.soft_cap_point(&segments, scored, hard_ceiling)
+            } else {
+                None
+            };
+            let cut = match pause_cut.or(soft_cap_cut) {
                 Some(cut) => cut,
-                None if pending >= max => self.hard_cut_point(&segments, scored),
+                None if pending >= hard_ceiling => {
+                    self.hard_cut_point(&segments, scored, self.start + hard_ceiling)
+                }
                 None => return chunks,
             };
+            if cut <= self.start {
+                return chunks;
+            }
             chunks.push(self.take_until(cut));
         }
     }
@@ -595,13 +646,42 @@ impl Chunker {
         Ok(scored + whole)
     }
 
-    /// Hard cut when no `pause` cut fired: within the `hard_cut_lookback`
-    /// window ending at `start + max_chunk`, cut at the latest pause midpoint
-    /// long enough to be a real gap (avoids splitting a word and leaves a
-    /// healthier final tail), or at the quietest VAD frame when speech runs
-    /// without pauses. Ties on energy go to the point closest to `max_chunk`.
-    fn hard_cut_point(&self, segments: &[Range<usize>], scored: usize) -> usize {
-        let hi = self.start + self.profile.max_chunk;
+    /// Soft-cap cut once past `max_chunk`: the latest pause midpoint within
+    /// `hard_cut_lookback` of the current audio (never before `min_chunk` or
+    /// after `hard_ceiling`) whose VAD gap reaches `SOFT_CAP_PAUSE_SAMPLES`.
+    /// `None` while speech keeps running without such a break, so the caller
+    /// keeps buffering up to `hard_ceiling` instead of cutting mid-phrase.
+    fn soft_cap_point(
+        &self,
+        segments: &[Range<usize>],
+        scored: usize,
+        hard_ceiling: usize,
+    ) -> Option<usize> {
+        if self.frame_samples == 0 {
+            return None;
+        }
+        let hi = scored.min(self.start + hard_ceiling);
+        let lo = (self.start + self.profile.max_chunk)
+            .saturating_sub(self.profile.hard_cut_lookback)
+            .max(self.start + self.profile.min_chunk)
+            .min(hi);
+        cut_candidates(segments, scored)
+            .into_iter()
+            .filter(|c| {
+                c.cut >= lo
+                    && c.cut <= hi
+                    && c.gap_seconds * RATE as f64 >= SOFT_CAP_PAUSE_SAMPLES as f64
+            })
+            .map(|c| c.cut)
+            .max()
+    }
+
+    /// Hard cut when no pause cut fired: within the `hard_cut_lookback` window
+    /// ending at `hi` (the profile's hard ceiling), cut at the latest pause
+    /// midpoint long enough to be a real gap (avoids splitting a word and
+    /// leaves a healthier final tail), or at the quietest VAD frame when speech
+    /// runs without pauses. Ties on energy go to the point closest to `hi`.
+    fn hard_cut_point(&self, segments: &[Range<usize>], scored: usize, hi: usize) -> usize {
         let lo = hi
             .saturating_sub(self.profile.hard_cut_lookback)
             .max(self.start + self.profile.min_chunk);
@@ -1059,9 +1139,10 @@ mod tests {
     }
 
     #[test]
-    fn live_cuts_at_a_one_and_a_half_second_pause() {
+    fn live_cuts_at_the_default_one_second_pause() {
         // Four seconds of speech, two seconds of silence, then speech again:
-        // the 1.5 s pause cuts the first chunk at the pause midpoint (4.75 s).
+        // the 1.0 s pause threshold cuts once 1 s of silence is confirmed, at
+        // the midpoint of the silence so far (~4.53 s).
         let pcm = clip(&probs_with_pauses(9.0, &[(4.0, 6.0)]));
         let mut chunker = live_chunker();
         let mut live = Vec::new();
@@ -1071,8 +1152,8 @@ mod tests {
         assert_eq!(live.len(), 1, "cut while recording at the long pause");
         let first = live[0].len() as f64 / RATE as f64;
         assert!(
-            (4.7..=4.9).contains(&first),
-            "first chunk is {first}s, expected the pause midpoint"
+            (4.5..=4.56).contains(&first),
+            "first chunk is {first}s, expected ~4.53s"
         );
         live.extend(chunker.finish());
         assert_eq!(live.len(), 2, "the remaining speech is the last chunk");
@@ -1080,10 +1161,10 @@ mod tests {
     }
 
     #[test]
-    fn live_ignores_brief_pauses_under_one_and_a_half_seconds() {
-        // A one-second pause in the middle of speech used to cut (300 ms
-        // threshold); now only silence of at least 1.5 s cuts before max.
-        let pcm = clip(&probs_with_pauses(8.0, &[(4.0, 5.0)]));
+    fn live_ignores_brief_pauses_under_one_second() {
+        // An 0.8 s pause in the middle of speech is shorter than the 1.0 s
+        // eager pause threshold, so nothing cuts before max (25 s).
+        let pcm = clip(&probs_with_pauses(8.0, &[(4.0, 4.8)]));
         let mut chunker = live_chunker();
         let mut live = Vec::new();
         for frame in pcm.chunks(FRAME) {
@@ -1091,11 +1172,126 @@ mod tests {
         }
         assert!(
             live.is_empty(),
-            "a one-second pause must not cut before max"
+            "a sub-second pause must not cut before max"
         );
         live.extend(chunker.finish());
         assert_eq!(lengths(&live), vec![pcm.len()]);
         assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn soft_max_past_soft_cap_waits_for_short_natural_pause() {
+        // Continuous speech from 0 to 26 s: max is 25 s, but with `soft_max` a
+        // long-form chunk must NOT hard-cut at 25 s while the user is talking.
+        let pcm = clip(&probs_with_pauses(32.0, &[(26.0, 26.6)]));
+        let profile = ChunkProfile::from_secs(12.0, 25.0, 2.5)
+            .with_pause(1.0)
+            .with_soft_max(40.0);
+        let mut chunker = chunker_with(profile);
+        assert_eq!(chunker.profile().hard_ceiling(), s(40.0));
+        let mut live = Vec::new();
+        for frame in pcm[..s(26.0)].chunks(FRAME) {
+            live.extend(chunker.push(frame));
+        }
+        assert!(live.is_empty(), "no cut past the 25 s soft cap mid-speech");
+        // Then a 0.6 s pause (shorter than the 1.0 s pause threshold, but over
+        // the 0.4 s soft-cap pause): it must cut DURING the pause, not at 25 s.
+        let mut cut_seen_at = None;
+        for frame in pcm[s(26.0)..].chunks(FRAME) {
+            let out = chunker.push(frame);
+            if !out.is_empty() && cut_seen_at.is_none() {
+                cut_seen_at = Some(chunker.samples());
+            }
+            live.extend(out);
+        }
+        let cut_seen_at = cut_seen_at.expect("soft-cap pause cut");
+        assert!(
+            cut_seen_at < s(26.6),
+            "cut fired while still silent (at {}s, pause ends at 26.6s)",
+            cut_seen_at as f64 / RATE as f64
+        );
+        let first = live[0].len() as f64 / RATE as f64;
+        assert!((25.9..=26.5).contains(&first), "first chunk {first}s");
+        live.extend(chunker.finish());
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn soft_max_catches_a_pause_straddling_the_soft_cap() {
+        // A 0.6 s pause from 24.7 to 25.3 s straddles the 25 s soft cap and is
+        // below the 1.0 s early pause threshold; cutting once past 25 s should
+        // land on that pause midpoint (~25.0 s) rather than waiting on.
+        let pcm = clip(&probs_with_pauses(30.0, &[(24.7, 25.3)]));
+        let profile = ChunkProfile::from_secs(12.0, 25.0, 2.5)
+            .with_pause(1.0)
+            .with_soft_max(40.0);
+        let mut chunker = chunker_with(profile);
+        let mut live = Vec::new();
+        for frame in pcm.chunks(FRAME) {
+            live.extend(chunker.push(frame));
+        }
+        assert_eq!(live.len(), 1, "one chunk cut around the straddling pause");
+        let first = live[0].len() as f64 / RATE as f64;
+        assert!((24.6..=25.4).contains(&first), "first chunk {first}s");
+        live.extend(chunker.finish());
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn soft_max_keeps_hard_cap_for_nonstop_speech() {
+        // Never even a 0.4 s pause for 45 s: the hard ceiling at 40 s still
+        // bounds the chunk via the hard-cut fallback (quietest frame here).
+        let pcm = clip(&probs_with_pauses(45.0, &[]));
+        let profile = ChunkProfile::from_secs(12.0, 25.0, 2.5)
+            .with_pause(1.0)
+            .with_soft_max(40.0);
+        let mut chunker = chunker_with(profile);
+        let mut live = Vec::new();
+        for frame in pcm[..s(39.5)].chunks(FRAME) {
+            live.extend(chunker.push(frame));
+        }
+        assert!(
+            live.is_empty(),
+            "still waiting before the 40 s hard ceiling"
+        );
+        let mut first_at_samples = None;
+        for frame in pcm[s(39.5)..].chunks(FRAME) {
+            let out = chunker.push(frame);
+            if !out.is_empty() && first_at_samples.is_none() {
+                first_at_samples = Some(chunker.samples());
+            }
+            live.extend(out);
+        }
+        let first_at_samples = first_at_samples.expect("hard cap cuts");
+        assert!(
+            (s(40.0)..=s(40.2)).contains(&first_at_samples),
+            "hard cap emitted chunk at {}s",
+            first_at_samples as f64 / RATE as f64
+        );
+        let first = live[0].len() as f64 / RATE as f64;
+        assert!((39.5..=40.0).contains(&first), "first chunk {first}s");
+        live.extend(chunker.finish());
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn hard_cap_profile_still_hard_cuts_at_max() {
+        // Non-soft profile (non-long-form models): max is still a hard cap.
+        let pcm = clip(&probs_with_pauses(28.0, &[]));
+        let profile = ChunkProfile::from_secs(12.0, 25.0, 2.5)
+            .with_pause(1.0)
+            .with_hard_cut_lookback(0.0);
+        assert!(!profile.soft_max);
+        assert_eq!(profile.hard_ceiling(), s(25.0));
+        let mut chunker = chunker_with(profile);
+        let mut live = Vec::new();
+        for frame in pcm.chunks(FRAME) {
+            live.extend(chunker.push(frame));
+        }
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].len(), s(25.0));
+        live.extend(chunker.finish());
+        assert_eq!(live.concat(), pcm);
     }
 
     #[test]
@@ -1114,8 +1310,8 @@ mod tests {
         live.extend(chunker.finish());
         assert_eq!(live.len(), 1, "trailing silence is not a chunk");
         assert!(
-            (s(2.7)..=s(2.8)).contains(&live[0].len()),
-            "the cut chunk keeps the speech and half the 1.5 s pause, got {}",
+            (s(2.4)..=s(2.65)).contains(&live[0].len()),
+            "the cut chunk keeps the speech and half the 1.0 s pause, got {}",
             live[0].len()
         );
         assert_eq!(

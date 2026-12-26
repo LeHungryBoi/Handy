@@ -448,7 +448,10 @@ impl DebugReporter {
             ),
         };
         let mut event = blank_event(session, mode_name, &reason);
-        apply_thresholds(&mut event, settings.live_chunk_profile());
+        apply_thresholds(
+            &mut event,
+            settings.live_chunk_profile_for_model(info.supports_long_form),
+        );
         event.model_id = model_id.to_string();
         event.arch = info.arch.clone();
         event.variant = info.variant.clone();

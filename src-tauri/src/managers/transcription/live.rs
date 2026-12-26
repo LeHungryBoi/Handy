@@ -63,7 +63,7 @@ impl<'a> LiveSession<'a> {
             LiveDecode::Chunked => {
                 info!("Live chunked decoding started (model '{}')", model_id);
                 let backend = settings.vad_backend;
-                let profile = settings.live_chunk_profile();
+                let profile = settings.live_chunk_profile_for_model(info.supports_long_form);
                 LiveDecoder::Chunked(Box::new(ChunkedDecode::new(
                     tm,
                     tm.engine.cancel_mark(),

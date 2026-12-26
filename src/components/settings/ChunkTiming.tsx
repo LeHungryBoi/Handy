@@ -20,7 +20,7 @@ export const ChunkTiming: React.FC<ChunkTimingProps> = ({
   return (
     <>
       <Slider
-        value={settings?.live_chunk_pause_secs ?? 1.5}
+        value={settings?.live_chunk_pause_secs ?? 1.0}
         onChange={(value) => updateSetting("live_chunk_pause_secs", value)}
         onReset={() => resetSetting("live_chunk_pause_secs")}
         isResetting={isUpdating("live_chunk_pause_secs")}

@@ -621,7 +621,7 @@
         },
         "max": {
           "title": "Maximum Chunk Length",
-          "description": "A live chunk is cut near this length when no long enough pause cuts it first (snapping up to 3s earlier to a short pause or quiet point instead of cutting mid-word). It never cuts past this length."
+          "description": "Upper length limit of a live chunk. For native long-form models (like Cohere or Whisper) this is a soft cap: past it, the chunk cuts at the next natural pause (about 0.4 s of silence) instead of cutting mid-phrase, up to a 40 s hard safety ceiling. For other models it is a hard cap (snapping up to 3 s back to a short pause or quiet point)."
         }
       },
       "languageDetection": {
