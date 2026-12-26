@@ -5,7 +5,9 @@
 //! gone when Handy quits. The pasteboard shortcut opens a picker window;
 //! choosing an entry types that text directly into the app the user was in
 //! before the picker opened, so recalling a transcript never overwrites the
-//! system clipboard.
+//! system clipboard. On Windows the picker opens next to the text caret (like
+//! Win+V), falling back to the mouse cursor or the foreground window, and hides
+//! itself when another window takes foreground focus.
 
 use crate::clipboard;
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
@@ -21,13 +23,280 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 const MAX_ENTRIES: usize = 50;
 
 const WINDOW_LABEL: &str = "pasteboard";
-const WINDOW_WIDTH: f64 = 420.0;
-const WINDOW_HEIGHT: f64 = 480.0;
-const WINDOW_MIN_WIDTH: f64 = 320.0;
-const WINDOW_MIN_HEIGHT: f64 = 220.0;
+// Includes a 10 CSS px transparent margin on each side for the custom card's
+// rounded corners and drop shadow (the visible card is 20 px narrower/taller).
+const WINDOW_WIDTH: f64 = 440.0;
+const WINDOW_HEIGHT: f64 = 500.0;
+const WINDOW_MIN_WIDTH: f64 = 340.0;
+const WINDOW_MIN_HEIGHT: f64 = 240.0;
 
 /// Sent to an already-open picker so it reloads the current entries.
 const REFRESH_EVENT: &str = "pasteboard-refresh";
+
+/// Physical-pixel gap between the caret/cursor and the picker.
+const PICKER_GAP_PX: i32 = 8;
+/// Height of a virtual anchor rectangle for a point like the mouse cursor, so
+/// the picker clears the cursor arrow.
+const CURSOR_ANCHOR_HEIGHT_PX: i32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScreenRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl ScreenRect {
+    fn width(self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    fn height(self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    fn contains_point(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        self.left < other.right
+            && self.right > other.left
+            && self.top < other.bottom
+            && self.bottom > other.top
+    }
+
+    fn center_x(self) -> i32 {
+        self.left + self.width() / 2
+    }
+
+    fn center_y(self) -> i32 {
+        self.top + self.height() / 2
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerAnchor {
+    Caret(ScreenRect),
+    Cursor { x: i32, y: i32 },
+    Window(ScreenRect),
+}
+
+impl PickerAnchor {
+    fn rect(self) -> ScreenRect {
+        match self {
+            Self::Caret(rect) | Self::Window(rect) => rect,
+            Self::Cursor { x, y } => ScreenRect {
+                left: x,
+                top: y,
+                right: x,
+                bottom: y + CURSOR_ANCHOR_HEIGHT_PX,
+            },
+        }
+    }
+}
+
+/// Chooses physical screen coordinates `(x, y)` for the picker inside
+/// `work_area` (which already excludes the taskbar). For caret/cursor anchors it
+/// opens just below the anchor and flips above when space below runs out, like
+/// Win+V. Window anchors center the picker over the window.
+fn picker_position(
+    anchor: PickerAnchor,
+    work_area: ScreenRect,
+    popup_width: i32,
+    popup_height: i32,
+) -> (i32, i32) {
+    let max_x = (work_area.right - popup_width).max(work_area.left);
+    let max_y = (work_area.bottom - popup_height).max(work_area.top);
+
+    if let PickerAnchor::Window(window_rect) = anchor {
+        let x = (window_rect.center_x() - popup_width / 2).clamp(work_area.left, max_x);
+        let y = (window_rect.center_y() - popup_height / 2).clamp(work_area.top, max_y);
+        return (x, y);
+    }
+
+    let rect = anchor.rect();
+    let below_y = rect.bottom + PICKER_GAP_PX;
+    let above_y = rect.top - PICKER_GAP_PX - popup_height;
+    let preferred_y = if below_y <= max_y {
+        below_y
+    } else if above_y >= work_area.top {
+        above_y
+    } else if (work_area.bottom - rect.bottom) >= (rect.top - work_area.top) {
+        below_y
+    } else {
+        above_y
+    };
+    let y = preferred_y.clamp(work_area.top, max_y);
+    let x = rect.left.clamp(work_area.left, max_x);
+    (x, y)
+}
+
+#[cfg(target_os = "windows")]
+fn position_pasteboard_on_windows(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, SetWindowPos,
+        GUITHREADINFO, SWP_NOACTIVATE, SWP_NOZORDER,
+    };
+
+    const MAX_CARET_WIDTH_PX: i32 = 64;
+    const MAX_CARET_HEIGHT_PX: i32 = 200;
+
+    fn to_rect(rect: ScreenRect) -> RECT {
+        RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        }
+    }
+
+    fn from_rect(rect: RECT) -> ScreenRect {
+        ScreenRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        }
+    }
+
+    fn window_rect(hwnd: windows::Win32::Foundation::HWND) -> Option<ScreenRect> {
+        let mut rect = RECT::default();
+        // SAFETY: hwnd is checked by the caller and rect outlives the call.
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+            let rect = from_rect(rect);
+            if rect.width() > 0 && rect.height() > 0 {
+                return Some(rect);
+            }
+        }
+        None
+    }
+
+    let hwnd = window
+        .hwnd()
+        .map_err(|error| format!("failed to get pasteboard window handle: {error}"))?;
+    let mut outer = RECT::default();
+    // SAFETY: hwnd belongs to the picker window and outer outlives the call.
+    unsafe { GetWindowRect(hwnd, &mut outer) }
+        .map_err(|error| format!("failed to read pasteboard window bounds: {error}"))?;
+    let outer = from_rect(outer);
+
+    // Resolve the anchor before showing the picker so the foreground thread
+    // still belongs to the app the user is typing in.
+    let foreground = unsafe { GetForegroundWindow() };
+    let foreground_rect = if foreground.is_invalid() {
+        None
+    } else {
+        window_rect(foreground)
+    };
+
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let got_gui = unsafe { GetGUIThreadInfo(0, &mut gui) }.is_ok();
+
+    let mut anchor = foreground_rect
+        .map(PickerAnchor::Window)
+        .unwrap_or(PickerAnchor::Window(ScreenRect {
+            left: outer.left,
+            top: outer.top,
+            right: outer.right,
+            bottom: outer.bottom,
+        }));
+
+    let mut found_caret = false;
+    if got_gui && !gui.hwndCaret.is_invalid() {
+        let rc = gui.rcCaret;
+        let caret_w = rc.right - rc.left;
+        let caret_h = rc.bottom - rc.top;
+        let mut top_left = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut bottom_right = POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        let plausible_size = (0..=MAX_CARET_WIDTH_PX).contains(&caret_w)
+            && (6..=MAX_CARET_HEIGHT_PX).contains(&caret_h);
+        // SAFETY: hwndCaret came from the foreground thread's GUI info; both
+        // points outlive the calls.
+        let converted = plausible_size
+            && unsafe { ClientToScreen(gui.hwndCaret, &mut top_left) }.as_bool()
+            && unsafe { ClientToScreen(gui.hwndCaret, &mut bottom_right) }.as_bool();
+        if converted {
+            let screen_caret = ScreenRect {
+                left: top_left.x,
+                top: top_left.y,
+                right: bottom_right.x,
+                bottom: bottom_right.y,
+            };
+            // Reject stale or off-screen carets outside the foreground window.
+            let in_foreground = foreground_rect
+                .map(|rect| screen_caret.intersects(rect))
+                .unwrap_or(true);
+            if in_foreground {
+                anchor = PickerAnchor::Caret(screen_caret);
+                found_caret = true;
+            }
+        }
+    }
+
+    if !found_caret {
+        let mut cursor = POINT::default();
+        // SAFETY: cursor outlives the call.
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok()
+            && foreground_rect
+                .map(|rect| rect.contains_point(cursor.x, cursor.y))
+                .unwrap_or(true)
+        {
+            anchor = PickerAnchor::Cursor {
+                x: cursor.x,
+                y: cursor.y,
+            };
+        }
+    }
+
+    let anchor_win_rect = to_rect(anchor.rect());
+    // SAFETY: anchor_win_rect outlives the call.
+    let monitor = unsafe { MonitorFromRect(&anchor_win_rect, MONITOR_DEFAULTTONEAREST) };
+    let mut monitor_info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: monitor came from MonitorFromRect and monitor_info outlives the call.
+    if !unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
+        return Err("failed to read monitor work area".to_string());
+    }
+    let work_area = from_rect(monitor_info.rcWork);
+    let popup_w = outer.width().min(work_area.width().max(1));
+    let popup_h = outer.height().min(work_area.height().max(1));
+    let (x, y) = picker_position(anchor, work_area, popup_w, popup_h);
+
+    // SAFETY: hwnd is valid; SetWindowPos moves/resizes without stealing focus
+    // or changing z-order before the picker is shown.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            popup_w,
+            popup_h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    }
+    .map_err(|error| format!("failed to position pasteboard window: {error}"))?;
+
+    debug!("Pasteboard positioned near {anchor:?} at ({x}, {y}) size {popup_w}x{popup_h}");
+    Ok(())
+}
 
 /// Time for the picker to hide and hand focus back to the previous app
 /// before the chosen text is typed.
@@ -184,6 +453,49 @@ pub fn hide_pasteboard(app: &AppHandle) {
     hide_pasteboard_on_main(app);
 }
 
+/// Win+V style dismissal: hide only when the picker is still on screen and a
+/// different top-level window is now in the foreground. Focus moving from our
+/// top-level HWND to its own WebView2 child keeps `is_foreground == true` and
+/// must not close the picker under the user's mouse.
+fn should_dismiss_on_focus_loss(is_visible: bool, is_foreground: bool) -> bool {
+    is_visible && !is_foreground
+}
+
+#[cfg(target_os = "windows")]
+fn hide_pasteboard_if_not_foreground(app: &AppHandle) {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+        return;
+    };
+    let is_visible = window.is_visible().unwrap_or(false);
+    let is_foreground = match window.hwnd() {
+        // SAFETY: GetForegroundWindow takes no arguments; comparing handles is
+        // read-only and the picker HWND is alive while `window` is held.
+        Ok(hwnd) => {
+            let foreground = unsafe { GetForegroundWindow() };
+            foreground == hwnd
+        }
+        Err(_) => true,
+    };
+    if should_dismiss_on_focus_loss(is_visible, is_foreground) {
+        debug!("Pasteboard lost foreground focus; hiding picker");
+        hide_pasteboard_on_main(app);
+    }
+}
+
+fn position_before_show(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    if let Err(e) = position_pasteboard_on_windows(window) {
+        warn!("Failed to position pasteboard near the caret ({e}); centering instead");
+        let _ = window.center();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window.center();
+    }
+}
+
 fn show_pasteboard_on_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
         // The shortcut toggles: a second press puts the picker away.
@@ -195,6 +507,7 @@ fn show_pasteboard_on_main(app: &AppHandle) {
             return;
         }
         previous_foreground::remember();
+        position_before_show(&window);
         if let Err(e) = window.show() {
             warn!("Failed to show the pasteboard window: {e}");
         }
@@ -218,11 +531,18 @@ fn show_pasteboard_on_main(app: &AppHandle) {
     .resizable(true)
     .maximizable(false)
     .minimizable(false)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .center()
-    .focused(true)
-    .visible(true);
+    .focused(false)
+    .visible(false);
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder = builder.center();
+    }
 
     if let Some(data_dir) = crate::portable::data_dir() {
         builder = builder.data_directory(data_dir.join("webview"));
@@ -230,6 +550,26 @@ fn show_pasteboard_on_main(app: &AppHandle) {
 
     match builder.build() {
         Ok(window) => {
+            #[cfg(target_os = "windows")]
+            {
+                let app = app.clone();
+                window.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::Focused(false)) {
+                        // Check foreground ownership after Windows finishes
+                        // switching activation, not mid-dispatch.
+                        let app = app.clone();
+                        let _ = app.clone().run_on_main_thread(move || {
+                            hide_pasteboard_if_not_foreground(&app);
+                        });
+                    }
+                });
+            }
+
+            position_before_show(&window);
+            if let Err(e) = window.show() {
+                warn!("Failed to show the pasteboard window: {e}");
+            }
+            let _ = window.unminimize();
             let _ = window.set_focus();
             debug!("Pasteboard window created");
         }
@@ -370,5 +710,163 @@ mod tests {
     fn unknown_id_has_no_text() {
         let pasteboard = Pasteboard::new();
         assert!(pasteboard.text_for(42).is_none());
+    }
+
+    #[test]
+    fn focus_loss_dismissal_only_when_another_window_is_foreground() {
+        // Visible and another app is foreground: dismiss.
+        assert!(should_dismiss_on_focus_loss(true, false));
+        // Focus moved to our own WebView2 child (still foreground): keep open.
+        assert!(!should_dismiss_on_focus_loss(true, true));
+        // Already hidden (e.g. user chose an entry): nothing to do.
+        assert!(!should_dismiss_on_focus_loss(false, false));
+    }
+
+    fn assert_fits_in_work_area(pos: (i32, i32), popup_w: i32, popup_h: i32, work: ScreenRect) {
+        let (x, y) = pos;
+        assert!(
+            x >= work.left && x + popup_w <= work.right,
+            "horizontal overflow: pos={pos:?} w={popup_w} work={work:?}"
+        );
+        assert!(
+            y >= work.top && y + popup_h <= work.bottom,
+            "vertical overflow: pos={pos:?} h={popup_h} work={work:?}"
+        );
+    }
+
+    #[test]
+    fn places_picker_below_caret_when_space_allows() {
+        let work = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let caret = ScreenRect {
+            left: 500,
+            top: 200,
+            right: 502,
+            bottom: 220,
+        };
+        let pos = picker_position(PickerAnchor::Caret(caret), work, 420, 480);
+        assert_eq!(pos, (500, 228));
+        assert_fits_in_work_area(pos, 420, 480, work);
+    }
+
+    #[test]
+    fn flips_above_caret_near_bottom_or_taskbar() {
+        let work = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let caret = ScreenRect {
+            left: 300,
+            top: 1010,
+            right: 302,
+            bottom: 1035,
+        };
+        let pos = picker_position(PickerAnchor::Caret(caret), work, 420, 480);
+        assert_eq!(pos, (300, 1010 - PICKER_GAP_PX - 480));
+        assert_fits_in_work_area(pos, 420, 480, work);
+    }
+
+    #[test]
+    fn right_edge_caret_never_pushes_picker_off_screen() {
+        let work = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Caret flush against the right edge, and even a bogus caret past it.
+        for caret_left in [1500, 1800, 1918, 1920, 2500] {
+            let caret = ScreenRect {
+                left: caret_left,
+                top: 300,
+                right: caret_left + 2,
+                bottom: 320,
+            };
+            let pos = picker_position(PickerAnchor::Caret(caret), work, 420, 480);
+            assert!(pos.0 <= work.right - 420);
+            assert_fits_in_work_area(pos, 420, 480, work);
+        }
+    }
+
+    #[test]
+    fn all_screen_edges_and_secondary_monitors_stay_inside_work_area() {
+        // Covers primary work area (taskbar bottom) and a secondary monitor to
+        // the left/above the primary (negative coordinates, taskbar on the left).
+        let work_areas = [
+            ScreenRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+            ScreenRect {
+                left: -1880,
+                top: -200,
+                right: 0,
+                bottom: 880,
+            },
+        ];
+        for work in work_areas {
+            let xs = [
+                work.left - 50,
+                work.left,
+                work.left + 1,
+                work.right - 2,
+                work.right,
+                work.right + 50,
+            ];
+            let ys = [
+                work.top - 50,
+                work.top,
+                work.top + 1,
+                work.bottom - 2,
+                work.bottom,
+                work.bottom + 50,
+            ];
+            for x in xs {
+                for y in ys {
+                    let caret = ScreenRect {
+                        left: x,
+                        top: y,
+                        right: x + 2,
+                        bottom: y + 20,
+                    };
+                    for anchor in [
+                        PickerAnchor::Caret(caret),
+                        PickerAnchor::Cursor { x, y },
+                        PickerAnchor::Window(ScreenRect {
+                            left: x - 300,
+                            top: y - 200,
+                            right: x + 300,
+                            bottom: y + 200,
+                        }),
+                    ] {
+                        let pos = picker_position(anchor, work, 420, 480);
+                        assert_fits_in_work_area(pos, 420, 480, work);
+                    }
+                }
+            }
+
+            // Even if the window is larger than the monitor work area, position
+            // clamps to the work area's top-left instead of panicking.
+            let tiny_pos = picker_position(
+                PickerAnchor::Caret(ScreenRect {
+                    left: work.right - 2,
+                    top: work.bottom - 20,
+                    right: work.right,
+                    bottom: work.bottom,
+                }),
+                work,
+                4000,
+                3000,
+            );
+            assert_eq!(tiny_pos, (work.left, work.top));
+        }
     }
 }

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
+import { X } from "lucide-react";
 import { commands, type PasteboardEntry } from "@/bindings";
 import "./Pasteboard.css";
 
@@ -79,41 +80,56 @@ const Pasteboard: React.FC = () => {
   }, [activeIndex]);
 
   return (
-    <div className="pb-root">
-      <header className="pb-header">
-        <div className="pb-title">{t("pasteboard.title")}</div>
-        <div className="pb-subtitle">{t("pasteboard.subtitle")}</div>
-      </header>
+    <div className="pb-frame">
+      <div className="pb-root">
+        <header className="pb-header" data-tauri-drag-region>
+          {/* Session lifetime and pick-to-type belong in code comments/design
+           * notes, not header chrome (see design.md counter example). */}
+          <div className="pb-title" data-tauri-drag-region>
+            <span className="pb-title-dot" data-tauri-drag-region />
+            <span data-tauri-drag-region>{t("pasteboard.title")}</span>
+          </div>
+          <button
+            type="button"
+            className="pb-close"
+            onClick={close}
+            title={t("common.close")}
+            aria-label={t("common.close")}
+          >
+            <X size={15} strokeWidth={2} />
+          </button>
+        </header>
 
-      {entries.length === 0 ? (
-        <div className="pb-empty">
-          <div className="pb-empty-title">{t("pasteboard.emptyTitle")}</div>
-          <div className="pb-empty-body">{t("pasteboard.emptyBody")}</div>
-        </div>
-      ) : (
-        <div className="pb-list" ref={listRef} role="listbox">
-          {entries.map((entry, index) => (
-            <button
-              key={entry.id}
-              type="button"
-              role="option"
-              aria-selected={index === activeIndex}
-              data-pb-index={index}
-              className={`pb-item${index === activeIndex ? " selected" : ""}`}
-              onClick={() => choose(entry.id)}
-              onMouseEnter={() => setSelected(index)}
-            >
-              <span className="pb-text">{entry.text}</span>
-              <span className="pb-time">{formatTime(entry.timestamp)}</span>
-            </button>
-          ))}
-        </div>
-      )}
+        {entries.length === 0 ? (
+          <div className="pb-empty">
+            <div className="pb-empty-title">{t("pasteboard.emptyTitle")}</div>
+            <div className="pb-empty-body">{t("pasteboard.emptyBody")}</div>
+          </div>
+        ) : (
+          <div className="pb-list" ref={listRef} role="listbox">
+            {entries.map((entry, index) => (
+              <button
+                key={entry.id}
+                type="button"
+                role="option"
+                aria-selected={index === activeIndex}
+                data-pb-index={index}
+                className={`pb-item${index === activeIndex ? " selected" : ""}`}
+                onClick={() => choose(entry.id)}
+                onMouseEnter={() => setSelected(index)}
+              >
+                <span className="pb-text">{entry.text}</span>
+                <span className="pb-time">{formatTime(entry.timestamp)}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
-      <footer className="pb-footer">
-        <span className="pb-footer-hint">{t("pasteboard.footer")}</span>
-        <span className="pb-footer-keys">{t("pasteboard.esc")}</span>
-      </footer>
+        <footer className="pb-footer">
+          <span className="pb-footer-hint">{t("pasteboard.footer")}</span>
+          <span className="pb-footer-keys">{t("pasteboard.esc")}</span>
+        </footer>
+      </div>
     </div>
   );
 };

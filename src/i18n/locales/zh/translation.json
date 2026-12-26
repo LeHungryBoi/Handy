@@ -1023,7 +1023,6 @@
   },
   "pasteboard": {
     "title": "Handy 剪贴板",
-    "subtitle": "本次会话中的最近转录。选择一条即可输入到之前的应用中。",
     "emptyTitle": "还没有转录文本",
     "emptyBody": "完成一次听写后，它会在这里保留到本次会话结束。Handy 不会保留音频。",
     "footer": "点击转录文本或按 Enter，将其输入到之前的应用。",
