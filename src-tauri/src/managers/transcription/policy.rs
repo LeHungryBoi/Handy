@@ -49,7 +49,7 @@ pub enum BatchDecode {
 /// Streaming wins: a streaming model handles long audio itself. Otherwise,
 /// when long-form chunking is on, every non-streaming model — including
 /// native long-form ones — decodes live in pause-cut chunks with the
-/// aggressive `LIVE` profile. With chunking off, nothing decodes live.
+/// `LIVE` profile. With chunking off, nothing decodes live.
 pub fn live_decode(model: ModelTraits, long_form_chunking: bool) -> LiveDecode {
     if model.streaming {
         LiveDecode::Stream

@@ -49,13 +49,13 @@ impl ChunkProfile {
     };
     /// Live: cut at the first decent pause after `min_chunk`, so each chunk
     /// decodes while the user is still speaking (or still paused) and little
-    /// is left to decode when they stop. Aggressive on purpose: on the 152 s
-    /// benchmark clip this brings the post-release wait from 6.8 s (batch
-    /// profile) to under 2 s.
+    /// is left to decode when they stop. Longer and less sensitive than the
+    /// original 4/7/1.5 s: natural thinking pauses under a second no longer
+    /// split a chunk, while release-to-text stays under a second per chunk.
     pub const LIVE: Self = Self {
-        target: 4 * RATE,
-        max_chunk: 7 * RATE,
-        min_chunk: RATE * 3 / 2,
+        target: 6 * RATE,
+        max_chunk: 10 * RATE,
+        min_chunk: RATE * 5 / 2,
         eager: true,
     };
 
@@ -78,8 +78,9 @@ const MIN_SPEECH_SAMPLES: usize = 250 * RATE / 1000;
 const MIN_SILENCE_SAMPLES: usize = 100 * RATE / 1000;
 const SPEECH_PAD_SAMPLES: usize = 30 * RATE / 1000;
 /// Live eager cuts: a pause at least this long cuts a chunk early, before it
-/// reaches the profile's target length.
-const EAGER_PAUSE_SAMPLES: usize = 300 * RATE / 1000;
+/// reaches the profile's target length. A full second of silence, so a brief
+/// breath or thinking pause mid-sentence does not split the chunk.
+const EAGER_PAUSE_SAMPLES: usize = 1000 * RATE / 1000;
 
 /// Chunking thresholds in user-facing units, for the debug overlay.
 #[derive(Clone, Copy, Debug)]
@@ -257,8 +258,8 @@ pub type MakeScorer = Box<dyn Fn() -> Result<Box<dyn SpeechScorer>> + Send>;
 /// its cut is certain, so it can be decoded while the user is still
 /// speaking. With the same [`ChunkProfile`], a clip pushed all at once is cut
 /// exactly as it is live: the same scores and the same plan. Live decoding
-/// uses [`ChunkProfile::LIVE`] (short chunks at the first pause); batch
-/// decoding uses [`ChunkProfile::BATCH`].
+/// uses [`ChunkProfile::LIVE`] (pause cuts at one second of silence once the
+/// chunk is long enough); batch decoding uses [`ChunkProfile::BATCH`].
 ///
 /// If the audio can't be scored (the VAD fails to load or to run), nothing
 /// more is cut and the rest is one chunk: chunking only places cuts, so the
@@ -475,11 +476,23 @@ impl Chunker {
                     self.stop_cutting(e);
                 }
             }
-            return if self.len > self.start {
-                vec![self.take_until(self.len)]
-            } else {
-                Vec::new()
-            };
+            if self.len <= self.start {
+                return Vec::new();
+            }
+            // A tail after a cut with no speech in it is trailing silence (the
+            // second half of the pause that cut the previous chunk, or the
+            // silence after the last utterance). Decoding it alone makes
+            // models hallucinate ("Thank you." on Cohere), so drop it; the
+            // samples stay counted in `samples()`.
+            if self.start > 0 && !self.uncut && !self.has_speech_after(self.start) {
+                debug!(
+                    "Dropping {:.2}s of trailing silence after the last chunk",
+                    seconds(self.len - self.start)
+                );
+                self.start = self.len;
+                return Vec::new();
+            }
+            return vec![self.take_until(self.len)];
         }
         let mut chunks = Vec::new();
         if !self.uncut && self.len - self.start > self.profile.max_chunk {
@@ -543,6 +556,17 @@ impl Chunker {
             return Ok(self.len);
         }
         Ok(scored + whole)
+    }
+
+    /// Whether the scored audio after `from` contains a confirmed speech
+    /// segment (the same minimum length `speech_segments` requires).
+    fn has_speech_after(&self, from: usize) -> bool {
+        if self.probs.is_empty() {
+            return false;
+        }
+        speech_segments(&self.probs, self.frame_samples, self.len)
+            .iter()
+            .any(|segment| segment.end > from)
     }
 
     /// Scoring failed: nothing more is cut, so the rest is one chunk.
@@ -810,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn live_profile_cuts_at_every_pause_and_decodes_while_recording() {
+    fn live_profile_cuts_near_target_and_stays_within_max() {
         // Speech with half-second pauses every 6 s.
         let pauses: Vec<(f64, f64)> = (1..=6)
             .map(|k| (k as f64 * 6.0 - 0.5, k as f64 * 6.0))
@@ -838,13 +862,12 @@ mod tests {
             }
             live.extend(out);
         }
-        // The first chunk is handed over as soon as the first pause is
-        // confirmed (a little after 5.5 s), long before the 40 s clip ends,
-        // and the rest follow during recording — no need to wait for speech
-        // to resume.
+        // The first chunk is handed over once it reaches the profile's target
+        // (6 s) at the pause, long before the 40 s clip ends, and the rest
+        // follow during recording — no need to wait for speech to resume.
         let first_cut_at = first_cut_at.expect("a cut while recording");
         assert!(
-            (5.5..=6.0).contains(&first_cut_at),
+            (6.0..=6.5).contains(&first_cut_at),
             "first cut at {first_cut_at}s"
         );
         let before_end = live.len();
@@ -854,10 +877,55 @@ mod tests {
             .iter()
             .map(|&n| n as f64 / RATE as f64)
             .collect();
-        // Every chunk stays within the live profile's max (7 s), and the cuts
-        // land in the pauses (each chunk ends just after 5.5, 11.5, ...).
-        assert!(secs.iter().all(|&s| s <= 7.05), "{secs:?}");
+        // Every chunk stays within the live profile's max (10 s), and the cuts
+        // land in the pauses once the chunk reaches the target.
+        assert!(secs.iter().all(|&s| s <= 10.05), "{secs:?}");
         assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn live_ignores_brief_pauses_before_target() {
+        // A half-second pause in the middle of speech used to cut early
+        // (300 ms pause threshold): the chunk must stay together until the
+        // target is reached or a full second of silence passes.
+        let pcm = clip(&probs_with_pauses(7.5, &[(4.0, 4.5)]));
+        let mut chunker = live_chunker();
+        let mut live = Vec::new();
+        for frame in pcm.chunks(FRAME) {
+            live.extend(chunker.push(frame));
+        }
+        assert!(live.is_empty(), "brief pause must not cut before target");
+        live.extend(chunker.finish());
+        assert_eq!(lengths(&live), vec![pcm.len()]);
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn live_drops_trailing_silence_chunk() {
+        // Two seconds of speech, then silence: the pause cuts one chunk and
+        // the silence left for the end must not be decoded as its own chunk
+        // (a silence-only chunk makes Cohere hallucinate "Thank you.").
+        let mut pcm = clip(&vec![1.0; s(2.0) / FRAME]);
+        pcm.extend(clip(&vec![0.0; s(2.0) / FRAME]));
+        let mut chunker = live_chunker();
+        let mut live = Vec::new();
+        for frame in pcm.chunks(FRAME) {
+            live.extend(chunker.push(frame));
+        }
+        assert_eq!(live.len(), 1, "one chunk cut at the long pause");
+        live.extend(chunker.finish());
+        assert_eq!(live.len(), 1, "trailing silence is not a chunk");
+        assert!(
+            (s(2.5)..=s(2.6)).contains(&live[0].len()),
+            "the cut chunk keeps the speech and half the pause, got {}",
+            live[0].len()
+        );
+        assert_eq!(
+            chunker.samples(),
+            pcm.len(),
+            "dropped silence still counts as recorded audio"
+        );
+        assert_eq!(live[0][..], pcm[..live[0].len()]);
     }
 
     fn live_chunker() -> Chunker {
@@ -892,7 +960,9 @@ mod tests {
         // speech spans the whole utterance rather than a tiny sliver at 0 s.
         assert!(live[0].len() > s(2.0), "chunk len {}", live[0].len());
         live.extend(chunker.finish());
-        assert_eq!(live.concat(), pcm, "every sample once, in order");
+        // The silence left after the cut is not a chunk of its own.
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0][..], pcm[..live[0].len()]);
     }
 
     #[test]

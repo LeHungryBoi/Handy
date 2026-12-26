@@ -36,7 +36,8 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
 
 | Commit      | Subject                                                                                | What it does / why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Main files                                                                                                                                                                                                                                                     |
 | ----------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| this commit | `feat(pasteboard): add session-only Handy pasteboard with shortcut picker`            | Adds Handy's own pasteboard: an in-memory list of recent dictation texts (no audio, never written to disk, gone when Handy quits), separate from the system clipboard and from History. Every finished dictation with non-empty final text is recorded (deduped against the newest entry, capped at 50). A new `pasteboard` shortcut binding (default `ctrl+shift+f9` on Windows, `option+shift+f9` on macOS, `ctrl+alt+shift+f9` on Linux) opens/toggles a small always-on-top picker window (`pasteboard`); choosing an entry (click, ↑/↓ + Enter) hides the picker, hands focus back to the previously focused window, and types the transcript with the direct-typing path (`clipboard::type_text_direct`), so the system clipboard is never touched. Esc or the shortcut again closes the picker. The shortcut is editable in Settings → General. | `src-tauri/src/pasteboard.rs` (new), `src-tauri/src/actions.rs`, `src-tauri/src/clipboard.rs`, `src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `src-tauri/capabilities/default.json`, `src/pasteboard/*` (new), `vite.config.ts`, `src/components/settings/general/GeneralSettings.tsx`, `src/bindings.ts`, `src/i18n/locales/*/translation.json`, `FORK_MAINTENANCE.md` |
+| this commit | `fix(live): relax pause chunking and drop trailing silence chunks`                     | Live `LIVE` profile relaxed from 4/7/1.5 s to 6/10/2.5 s (target/max/min) and the early-pause threshold from 300 ms to 1 s, so brief thinking pauses no longer split chunks and chunks are longer. In eager `finish()`, a tail after a cut with no confirmed speech segment (the rest of the pause that cut the previous chunk, or pre-close silence) is dropped instead of decoded as its own chunk: Cohere Nano transcribed those 0.2–0.3 s silence-only tails as "Thank you." (and occasionally "Okay."), and dropping them removes the hallucination at the source. Dropped samples remain counted in `samples()`. | `src-tauri/src/audio_toolkit/chunking.rs`, `managers/transcription/policy.rs`, `cli.rs`, `FORK_MAINTENANCE.md`                                                                                                                                                  |
+| `f2a69143`  | `feat(pasteboard): add session-only Handy pasteboard with shortcut picker`            | Adds Handy's own pasteboard: an in-memory list of recent dictation texts (no audio, never written to disk, gone when Handy quits), separate from the system clipboard and from History. Every finished dictation with non-empty final text is recorded (deduped against the newest entry, capped at 50). A new `pasteboard` shortcut binding (default `ctrl+shift+f9` on Windows, `option+shift+f9` on macOS, `ctrl+alt+shift+f9` on Linux) opens/toggles a small always-on-top picker window (`pasteboard`); choosing an entry (click, ↑/↓ + Enter) hides the picker, hands focus back to the previously focused window, and types the transcript with the direct-typing path (`clipboard::type_text_direct`), so the system clipboard is never touched. Esc or the shortcut again closes the picker. The shortcut is editable in Settings → General. | `src-tauri/src/pasteboard.rs` (new), `src-tauri/src/actions.rs`, `src-tauri/src/clipboard.rs`, `src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `src-tauri/capabilities/default.json`, `src/pasteboard/*` (new), `vite.config.ts`, `src/components/settings/general/GeneralSettings.tsx`, `src/bindings.ts`, `src/i18n/locales/*/translation.json`, `FORK_MAINTENANCE.md` |
 | `b3582446`  | `fix(debug): keep top timeline and VAD state live while a chunk decodes`               | `AudioClock` now keeps every scored frame of the recording (peaks + probs; the 12 s raw window is the tail of those vectors). The gated top timeline, playhead, waveform, VAD now/speech/silence/pause fields and the growing pending tail are computed from the clock's own VAD on both `audio_tick` (audio delivery thread) and worker snapshots, so the debug overlay stays live while the decode worker is busy and the chunker is behind its queue; only chunk cuts/chunk entries still wait for the chunker. Falls back to the chunker's frames if the clock VAD was never attached. | `src-tauri/src/managers/transcription/debug.rs`, `FORK_MAINTENANCE.md`                                                                                                                                                                                         |
 | `54d4922e`  | `fix(live): use aggressive pause chunking for long-form models too`                    | Removes `LIVE_LONG`/`live_for`; native long-form models (Cohere, Whisper) now use the same aggressive `LIVE` profile as every other non-streaming model (`4/7/1.5`, eager): cut at the first confirmed pause after 1.5 s, any pause after 4 s, 7 s hard cap. `10/15/10` was rejected because a short sentence followed by a long pause was not processed until 10 s accumulated (bad release-to-text feel). `policy.rs` still routes all non-streaming models to live chunking when `long_form_chunking` is ON. | `src-tauri/src/audio_toolkit/chunking.rs`, `managers/transcription/{policy,live,bench,debug}.rs`, `lib.rs`, `cli.rs`                                                                                                                                           |
 | `83ad49b8`  | `feat(live): decode native long-form models live with longer chunks`                   | First cut of the long-form live idea: policy change so long-form models decode live, with `ChunkProfile::LIVE_LONG` (10/15/10 s, eager). Profile layout superseded by `54d4922e`; the policy change remains.                                                                                                                                                                                                                                                                                                    | `audio_toolkit/chunking.rs`, `managers/transcription/{policy,live,debug,bench}.rs`, `lib.rs`, `cli.rs`                                                                                                                                                         |
@@ -108,7 +109,8 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
   modified by the fork): `live_decode` → `Stream` if streaming; `Chunked` if
   `long_form_chunking` ON for **any** non-streaming model, including native long-form
   ones; otherwise `None` (nothing until release, then batch). The live decode always
-  uses `ChunkProfile::LIVE` (4/7/1.5 s, eager). `batch_decode` is unchanged: long-form
+  uses `ChunkProfile::LIVE` (6/10/2.5 s, 1 s early pause, eager). `batch_decode` is
+  unchanged: long-form
   and streaming models decode a clip in one run (`Whole`), only non-long-form
   non-streaming models get batch `Chunked` (30/40/5). Upstream's original rule skipped
   live chunking for `long_form` models (`long_form_chunking && !model.long_form`);
@@ -119,17 +121,27 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
 ### Eager live chunking
 
 - `src-tauri/src/audio_toolkit/chunking.rs`: `ChunkProfile::BATCH` = 30/40/5 s
-  (`eager: false`); `LIVE` = 4/7/1.5 s (`eager: true`); `from_secs(target, max, min)`
+  (`eager: false`); `LIVE` = 6/10/2.5 s (`eager: true`); `from_secs(target, max, min)`
   always eager. All live chunking (short or long audio, any non-streaming model) uses
   `LIVE`.
 - Eager cut rules (`Chunker::push_eager`): score per frame; cut at the trailing
   confirmed pause (midpoint of the pause after the current chunk's last speech
   segment) once `pending >= min` and either `pending >= target` or the gap is
-  `>= EAGER_PAUSE_SAMPLES` (300 ms); otherwise hard-cut at `start + max` when
-  `pending >= max`. `finish()` emits the remaining tail as the last chunk. With
-  `LIVE`: a 1.5 s+ utterance followed by a pause cuts as soon as the pause is
-  confirmed; a 3 s pause cuts even after a short 4 s sentence; speaking without any
-  pause is hard-cut every 7 s.
+  `>= EAGER_PAUSE_SAMPLES` (1000 ms); otherwise hard-cut at `start + max` when
+  `pending >= max`. `finish()` emits the remaining tail as the last chunk, except a
+  tail after a cut with no confirmed speech segment, which is dropped instead of
+  decoded (see below). With `LIVE`: a 2.5 s+ utterance followed by a 1 s pause cuts
+  early; a pause of any length cuts once the chunk reaches 6 s; a short (<1 s)
+  thinking pause before 6 s no longer splits the chunk; speaking without any pause
+  is hard-cut every 10 s.
+- Trailing-silence drop: in eager `finish()`, when `start > 0` (a chunk was already
+  cut) and the remaining scored tail has no speech segment (`has_speech_after`), the
+  tail is not emitted as a chunk — it is typically the second half of the pause that
+  cut the previous chunk, or silence before release. Cohere Nano decoded those
+  0.15–0.3 s tails as "Thank you." (or "Okay."); skipping them removes the
+  hallucination. `samples()` still counts the dropped audio so the whole-recording
+  check in `live.rs` passes; a clip with no cuts at all (`start == 0`) is never
+  dropped.
 - `thresholds(profile)` feeds the overlay and benchmark; `bench_live_chunked` uses the
   same chunker.
 
@@ -143,7 +155,7 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
   `--json`. Stdout is clean; logs go to stderr.
 - `-f` without `--bench-live` runs the batch path (`batch_decode` → `Whole` for
   long-form models, `Chunked` otherwise). `--bench-live` simulates the live eager
-  chunked path with a simulated clock; default profile is `LIVE` (4/7/1.5),
+  chunked path with a simulated clock; default profile is `LIVE` (6/10/2.5),
   overridable with `--chunk-secs` for experiments.
 - On Windows the release exe is a GUI-subsystem binary: capture output with
   `Start-Process -Wait -RedirectStandardOutput/...`, not a bare `&` pipeline.
@@ -234,25 +246,38 @@ wall-clock batch runs. The metric that matters for this fork is **release-to-tex
 | Model / path                                                   | Chunks | Total decode            | Speed         | Max backlog | Max stale   | Release → text          |
 | -------------------------------------------------------------- | ------ | ----------------------- | ------------- | ----------- | ----------- | ----------------------- |
 | Cohere Nano, whole-clip batch (upstream `LiveDecode::None`)    | 1      | 7.44 s                  | 20.5× RT      | —           | —           | 7.44 s (grows linearly) |
-| Cohere Nano, live `4/7/1.5` (current default since `54d4922e`) | 49     | 14.01–14.57 s           | 10.5–10.9× RT | 0.0 s       | 0.53–0.55 s | **0.22–0.23 s**         |
+| Cohere Nano, live `6/10/2.5` (current default, 1 s early pause) | 22   | 11.05 s                 | 13.8× RT      | 0.0 s       | 0.73 s      | **0.25 s**              |
+| Cohere Nano, live `8/12/4` (1 s early pause, tried)            | 18     | 10.22 s                 | 15.0× RT      | 0.0 s       | 0.85 s      | 0.24 s                  |
+| Cohere Nano, live `4/7/1.5` (previous default `54d4922e`, 300 ms early pause) | 49 | 14.01–14.57 s | 10.5–10.9× RT | 0.0 s | 0.53–0.55 s | 0.22–0.23 s |
 | Cohere Nano, live `10/15/10` (`83ad49b8`, rejected)            | 14     | 8.76 s                  | 17.5× RT      | 0.0 s       | 0.90 s      | 0.22 s (≤ ~0.8 s worst) |
 | Cohere Nano, forced live `10/15/5`                             | 23     | 10.22 s                 | 15.0× RT      | 0.0 s       | 0.62 s      | 0.42 s                  |
 | Cohere Nano, forced live `8/12/8`                              | 18     | 9.48 s                  | 16.1× RT      | 0.0 s       | 0.74 s      | 0.23 s                  |
 | Cohere Nano, forced live `15/20/15`                            | 10     | 8.17 s                  | 18.7× RT      | 0.0 s       | 1.19 s      | 0.22 s                  |
 | Cohere Nano, forced live `20/25/20`                            | 8      | 7.80 s                  | 19.6× RT      | 0.0 s       | 1.26 s      | 0.22 s                  |
 | Cohere Nano, forced live `30/40/30`                            | 5      | 7.91 s                  | 19.3× RT      | 0.0 s       | 2.27 s      | 0.99 s                  |
-| Qwen3-ASR 0.6B, live `4/7/1.5` (current default)               | 49     | 31.93 s (re-run 33.8 s) | 4.8× RT       | 0.0–0.25 s  | 1.31–1.71 s | 0.48 s                  |
+| Qwen3-ASR 0.6B, live `4/7/1.5` (previous default)              | 49     | 31.93 s (re-run 33.8 s) | 4.8× RT       | 0.0–0.25 s  | 1.31–1.71 s | 0.48 s                  |
 | Qwen3-ASR 0.6B, forced live `10/15/10`                         | 14     | 23.13 s                 | 6.6× RT       | 0.0 s       | 2.27 s      | 0.48 s                  |
 | Qwen3-ASR 0.6B, forced live `15/20/15`                         | 10     | 21.41 s                 | 7.1× RT       | 0.0 s       | 3.22 s      | 0.50 s                  |
 | Qwen3-ASR 0.6B, batch chunked (`-f`)                           | —      | 18.68 s (best of 3)     | 8.2× RT       | —           | —           | 18.68 s                 |
 
-- Why `LIVE` (4/7/1.5) wins for release-to-text: the post-release tail is already
-  ~0.2 s (only the last pending chunk, ≤7 s, is decoded after release), max stale is
-  the lowest (0.53 s vs 0.90 s for `10/15/10`), and a short 4 s sentence followed by a
-  3 s pause is cut and decoded immediately instead of waiting for 10 s of audio to
-  accumulate. `10/15/10` had lower total compute (8.8 s vs 14.6 s over 153 s) but that
-  extra compute happens while the user speaks and is not felt.
-- Real-world app logs (Cohere Nano, `LIVE`, 2026-12-25 22:52–22:56): transcription
+- Why `LIVE` wins for release-to-text: the post-release tail is small (only the last
+  pending chunk, ≤ max, is decoded after release), and cuts land at pauses during
+  speech so the bulk of a long recording decodes before release. The original
+  4/7/1.5 s profile with a 300 ms early-pause threshold cut at nearly every breath
+  pause (49 chunks on the 153 s clip, avg ~3 s) and split a sentence whenever the
+  speaker paused briefly; Cohere's accuracy on those short fragments was worse. Moving
+  to 6/10/2.5 s with a 1 s early-pause threshold halves the chunk count (22) and keeps
+  the same ~0.25 s release-to-text and ~0.73 s max stale. `10/15/10` was rejected
+  earlier because a short sentence followed by a 3 s pause waited until 10 s
+  accumulated; the current rule cuts at 1 s of silence once 2.5 s has accumulated.
+- Cohere "Thank you." fix (2026-12-26): real recordings that used to end in
+  "Thank you." (`handy-1798277734/145/981/719/21534.wav`) had a 0.15–0.3 s
+  silence-only final chunk cut off by the eager pause rule, which Cohere decoded as
+  "Thank you." / "Okay.". Dropping a speechless tail after a cut removes it; re-running
+  those recordings with the new build gives no "Thank you." and cleaner transcripts
+  (e.g. 41.9 s recording: 10 → 6 chunks, release 0.41 s; 21.9 s recording: 8 → 3
+  chunks, release 0.29 s).
+- Real-world app logs (Cohere Nano, old `LIVE`, 2026-12-25 22:52–22:56): transcription
   finalized in 0.50 s for 31.26 s of audio, 0.63 s for 43.33 s, and 0.16 s for 50.22 s
   — the bulk of a long recording decodes during speech.
 - Chunked Cohere / live Qwen transcripts retain filler words ("uh/um") that the Cohere
