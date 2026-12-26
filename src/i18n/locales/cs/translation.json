@@ -604,6 +604,24 @@
         "title": "Dělení dlouhého zvuku",
         "description": "Před přepisem rozdělí dlouhé nahrávky v pauzách, což obvykle zlepšuje kvalitu přepisu. Přepisované soubory a dlouhé opakované přepisy se rozdělují vždy."
       },
+      "chunkTiming": {
+        "pause": {
+          "title": "Silence Before Splitting",
+          "description": "How long you must be silent before a pause splits a live chunk. Shorter splits sooner; longer makes fewer, larger chunks."
+        },
+        "min": {
+          "title": "Minimum Chunk Length",
+          "description": "A live chunk is never split before this length (unless the recording ends)."
+        },
+        "target": {
+          "title": "Target Chunk Length",
+          "description": "Preferred chunk length when planning cuts over a finished recording; live cuts split at the pause threshold once the minimum is reached."
+        },
+        "max": {
+          "title": "Maximum Chunk Length",
+          "description": "A live chunk is force-split at this length when no long enough pause has cut it first."
+        }
+      },
       "languageDetection": {
         "title": "Omezit Automaticky na mé jazyky",
         "description": "Automaticky vybírá jen z vašich preferovaných jazyků pomocí malého detektoru jazyka. Zapněte to, pokud Automaticky stále volí jazyk, kterým nemluvíte",

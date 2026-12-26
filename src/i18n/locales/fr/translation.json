@@ -604,6 +604,24 @@
         "title": "Découpage des longs enregistrements",
         "description": "Découpe les longs enregistrements aux pauses avant la transcription, ce qui améliore généralement la qualité de la transcription. Les fichiers transcrits et les longues re-transcriptions sont toujours découpés."
       },
+      "chunkTiming": {
+        "pause": {
+          "title": "Silence Before Splitting",
+          "description": "How long you must be silent before a pause splits a live chunk. Shorter splits sooner; longer makes fewer, larger chunks."
+        },
+        "min": {
+          "title": "Minimum Chunk Length",
+          "description": "A live chunk is never split before this length (unless the recording ends)."
+        },
+        "target": {
+          "title": "Target Chunk Length",
+          "description": "Preferred chunk length when planning cuts over a finished recording; live cuts split at the pause threshold once the minimum is reached."
+        },
+        "max": {
+          "title": "Maximum Chunk Length",
+          "description": "A live chunk is force-split at this length when no long enough pause has cut it first."
+        }
+      },
       "languageDetection": {
         "title": "Limiter Automatique à mes langues",
         "description": "Automatique ne choisit que parmi vos langues préférées, grâce à un petit détecteur de langue. Activez cette option si Automatique choisit souvent une langue que vous ne parlez pas",

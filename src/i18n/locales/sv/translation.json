@@ -604,6 +604,24 @@
         "title": "Dela upp långt ljud",
         "description": "Delar upp långa inspelningar vid pauser före transkribering, vilket oftast förbättrar transkriberingen. Transkriberade filer och långa omtranskriberingar delas alltid upp."
       },
+      "chunkTiming": {
+        "pause": {
+          "title": "Silence Before Splitting",
+          "description": "How long you must be silent before a pause splits a live chunk. Shorter splits sooner; longer makes fewer, larger chunks."
+        },
+        "min": {
+          "title": "Minimum Chunk Length",
+          "description": "A live chunk is never split before this length (unless the recording ends)."
+        },
+        "target": {
+          "title": "Target Chunk Length",
+          "description": "Preferred chunk length when planning cuts over a finished recording; live cuts split at the pause threshold once the minimum is reached."
+        },
+        "max": {
+          "title": "Maximum Chunk Length",
+          "description": "A live chunk is force-split at this length when no long enough pause has cut it first."
+        }
+      },
       "languageDetection": {
         "title": "Begränsa Automatiskt till mina språk",
         "description": "Automatiskt väljer bara bland dina föredragna språk med hjälp av en liten språkidentifiering. Slå på det om Automatiskt fortsätter att välja ett språk du inte talar",

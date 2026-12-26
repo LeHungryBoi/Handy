@@ -220,6 +220,8 @@ pub struct DecodeDebugEvent {
     pub target_secs: f64,
     pub max_chunk_secs: f64,
     pub min_chunk_secs: f64,
+    /// Minimum confirmed pause that cuts a live chunk.
+    pub pause_secs: f64,
     pub lookahead_secs: f64,
     pub vad_threshold: f64,
     pub vad_neg_threshold: f64,
@@ -290,6 +292,7 @@ fn apply_thresholds(event: &mut DecodeDebugEvent, profile: chunking::ChunkProfil
     event.target_secs = t.target_secs;
     event.max_chunk_secs = t.max_chunk_secs;
     event.min_chunk_secs = t.min_chunk_secs;
+    event.pause_secs = t.pause_secs;
     event.lookahead_secs = t.lookahead_secs;
     event.vad_threshold = t.vad_threshold as f64;
     event.vad_neg_threshold = t.vad_neg_threshold as f64;
@@ -316,6 +319,7 @@ fn blank_event(session: u32, mode: &str, reason: &str) -> DecodeDebugEvent {
         target_secs: 0.0,
         max_chunk_secs: 0.0,
         min_chunk_secs: 0.0,
+        pause_secs: 0.0,
         lookahead_secs: 0.0,
         vad_threshold: 0.0,
         vad_neg_threshold: 0.0,
@@ -444,6 +448,7 @@ impl DebugReporter {
             ),
         };
         let mut event = blank_event(session, mode_name, &reason);
+        apply_thresholds(&mut event, settings.live_chunk_profile());
         event.model_id = model_id.to_string();
         event.arch = info.arch.clone();
         event.variant = info.variant.clone();

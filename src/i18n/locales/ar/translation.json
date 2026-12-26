@@ -604,6 +604,24 @@
         "title": "تقسيم الصوت الطويل",
         "description": "يقسّم التسجيلات الطويلة عند فترات التوقف قبل نسخها، مما يحسّن أداء النسخ عادةً. تُقسَّم الملفات المنسوخة وعمليات إعادة النسخ الطويلة دائمًا."
       },
+      "chunkTiming": {
+        "pause": {
+          "title": "Silence Before Splitting",
+          "description": "How long you must be silent before a pause splits a live chunk. Shorter splits sooner; longer makes fewer, larger chunks."
+        },
+        "min": {
+          "title": "Minimum Chunk Length",
+          "description": "A live chunk is never split before this length (unless the recording ends)."
+        },
+        "target": {
+          "title": "Target Chunk Length",
+          "description": "Preferred chunk length when planning cuts over a finished recording; live cuts split at the pause threshold once the minimum is reached."
+        },
+        "max": {
+          "title": "Maximum Chunk Length",
+          "description": "A live chunk is force-split at this length when no long enough pause has cut it first."
+        }
+      },
       "languageDetection": {
         "title": "قصر الوضع التلقائي على لغاتي",
         "description": "يختار الوضع التلقائي من لغاتك المفضلة فقط، باستخدام أداة صغيرة لاكتشاف اللغة. فعّل هذا إذا ظل الوضع التلقائي يختار لغة لا تتحدثها",

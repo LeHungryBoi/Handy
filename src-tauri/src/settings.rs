@@ -564,6 +564,16 @@ pub struct AppSettings {
     /// decides whether silence is dropped from recordings.
     #[serde(default = "default_long_form_chunking")]
     pub long_form_chunking: bool,
+    /// Live chunking timing, in seconds. Read through
+    /// [`AppSettings::live_chunk_profile`], which clamps and orders them.
+    #[serde(default = "default_live_chunk_pause_secs")]
+    pub live_chunk_pause_secs: f64,
+    #[serde(default = "default_live_chunk_target_secs")]
+    pub live_chunk_target_secs: f64,
+    #[serde(default = "default_live_chunk_max_secs")]
+    pub live_chunk_max_secs: f64,
+    #[serde(default = "default_live_chunk_min_secs")]
+    pub live_chunk_min_secs: f64,
     #[serde(default)]
     pub language_detection: LanguageDetectionMode,
     /// Seconds of speech the language detector hears (debug). Read through
@@ -645,6 +655,28 @@ fn default_vad_enabled() -> bool {
 fn default_long_form_chunking() -> bool {
     true
 }
+
+fn default_live_chunk_pause_secs() -> f64 {
+    1.5
+}
+
+fn default_live_chunk_target_secs() -> f64 {
+    6.0
+}
+
+fn default_live_chunk_max_secs() -> f64 {
+    10.0
+}
+
+fn default_live_chunk_min_secs() -> f64 {
+    2.5
+}
+
+/// Bounds for the live chunking timing settings, in seconds.
+pub const LIVE_CHUNK_PAUSE_SECS: std::ops::RangeInclusive<f64> = 0.3..=3.0;
+pub const LIVE_CHUNK_TARGET_SECS: std::ops::RangeInclusive<f64> = 2.0..=15.0;
+pub const LIVE_CHUNK_MAX_SECS: std::ops::RangeInclusive<f64> = 4.0..=25.0;
+pub const LIVE_CHUNK_MIN_SECS: std::ops::RangeInclusive<f64> = 1.0..=5.0;
 
 fn default_language_detection_window_secs() -> u32 {
     5
@@ -1096,6 +1128,10 @@ pub fn get_default_settings() -> AppSettings {
         vad_enabled: default_vad_enabled(),
         vad_backend: VadBackend::default(),
         long_form_chunking: default_long_form_chunking(),
+        live_chunk_pause_secs: default_live_chunk_pause_secs(),
+        live_chunk_target_secs: default_live_chunk_target_secs(),
+        live_chunk_max_secs: default_live_chunk_max_secs(),
+        live_chunk_min_secs: default_live_chunk_min_secs(),
         language_detection: LanguageDetectionMode::default(),
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
@@ -1117,6 +1153,26 @@ impl AppSettings {
     pub fn language_detection_window_samples(&self) -> usize {
         let (min, max) = LANGUAGE_DETECTION_WINDOW_SECS.into_inner();
         self.language_detection_window_secs.clamp(min, max) as usize * 16_000
+    }
+
+    /// The live chunking profile the settings' timings describe. Every value
+    /// is clamped to its slider's bounds, and the lengths are ordered
+    /// `min <= target <= max` so a hand-edited store can't produce an invalid
+    /// profile.
+    pub fn live_chunk_profile(&self) -> crate::audio_toolkit::chunking::ChunkProfile {
+        let clamp = |value: f64, bounds: std::ops::RangeInclusive<f64>| {
+            let (lo, hi) = bounds.into_inner();
+            if value.is_finite() {
+                value.clamp(lo, hi)
+            } else {
+                lo
+            }
+        };
+        let min = clamp(self.live_chunk_min_secs, LIVE_CHUNK_MIN_SECS);
+        let target = clamp(self.live_chunk_target_secs, LIVE_CHUNK_TARGET_SECS).max(min);
+        let max = clamp(self.live_chunk_max_secs, LIVE_CHUNK_MAX_SECS).max(target);
+        let pause = clamp(self.live_chunk_pause_secs, LIVE_CHUNK_PAUSE_SECS);
+        crate::audio_toolkit::chunking::ChunkProfile::from_secs(target, max, min).with_pause(pause)
     }
 
     pub fn active_post_process_provider(&self) -> Option<&PostProcessProvider> {
@@ -1718,6 +1774,31 @@ mod tests {
         // matching legacy mode rather than the new hold-or-toggle default.
         assert_eq!(settings.shortcut_activation, ShortcutActivation::Toggle);
         assert_eq!(settings.transcribe_gpu_device, None);
+    }
+
+    #[test]
+    fn live_chunk_profile_clamps_and_orders_settings() {
+        const RATE: usize = 16_000;
+        let defaults = get_default_settings();
+        let profile = defaults.live_chunk_profile();
+        assert_eq!(profile.target, 6 * RATE);
+        assert_eq!(profile.max_chunk, 10 * RATE);
+        assert_eq!(profile.min_chunk, 5 * RATE / 2);
+        assert_eq!(profile.pause, 3 * RATE / 2);
+        assert!(profile.eager);
+
+        let mut settings = defaults;
+        settings.live_chunk_min_secs = 9.0;
+        settings.live_chunk_target_secs = 1.0;
+        settings.live_chunk_max_secs = 2.0;
+        settings.live_chunk_pause_secs = 0.0;
+        let profile = settings.live_chunk_profile();
+        // 9 s min clamps to 5, target 1 clamps to 2 then rises to min, max 2
+        // clamps to 4 then rises to target, pause 0 clamps to 0.3.
+        assert_eq!(profile.min_chunk, 5 * RATE);
+        assert_eq!(profile.target, 5 * RATE);
+        assert_eq!(profile.max_chunk, 5 * RATE);
+        assert_eq!(profile.pause, 4800);
     }
 
     #[test]

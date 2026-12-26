@@ -481,11 +481,11 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
     } else if (debug.vad_failed) {
       pendingHint = "VAD failed — the rest is decoded as one piece";
     } else if (debug.pending_secs < debug.min_chunk_secs) {
-      pendingHint = `chunk ${fmtSecs(debug.pending_secs)} — cuts at a pause once it reaches min ${fmtSecs(debug.min_chunk_secs)} (or hard cut at max ${fmtSecs(debug.max_chunk_secs)})`;
+      pendingHint = `chunk ${fmtSecs(debug.pending_secs)} — cuts at a pause ≥ ${fmtSecs2(debug.pause_secs)} once it reaches min ${fmtSecs(debug.min_chunk_secs)} (or hard cut at max ${fmtSecs(debug.max_chunk_secs)})`;
     } else if (debug.vad_state === "silence") {
-      pendingHint = `in a pause (${fmtSecs2(debug.current_gap_secs)}): cuts as soon as the pause is confirmed (≥ ${debug.min_silence_ms.toFixed(0)}ms silence)`;
+      pendingHint = `in a pause (${fmtSecs2(debug.current_gap_secs)}): cuts once the pause reaches ${fmtSecs2(debug.pause_secs)}`;
     } else if (debug.vad_state === "speech") {
-      pendingHint = `speaking: cuts at the next pause (≥ ${debug.min_silence_ms.toFixed(0)}ms silence); hard cut at max ${fmtSecs(debug.max_chunk_secs)}`;
+      pendingHint = `speaking: cuts at the next pause of ≥ ${fmtSecs2(debug.pause_secs)}; hard cut at max ${fmtSecs(debug.max_chunk_secs)}`;
     } else {
       pendingHint = "waiting for audio";
     }
@@ -642,12 +642,12 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
                       <div className="dbg-row">
                         <span className="dbg-k">THRESHOLDS</span>
                         <span>
-                          target {fmtSecs(debug.target_secs)} · max{" "}
+                          pause {fmtSecs2(debug.pause_secs)} · max{" "}
                           {fmtSecs(debug.max_chunk_secs)} · min{" "}
-                          {fmtSecs(debug.min_chunk_secs)} · cuts at the first
-                          confirmed pause once ≥ min (a long pause cuts
-                          earlier); no pause → hard cut at max{" "}
-                          {fmtSecs(debug.cut_threshold_secs)}
+                          {fmtSecs(debug.min_chunk_secs)} · target{" "}
+                          {fmtSecs(debug.target_secs)} · cuts at a pause ≥{" "}
+                          {fmtSecs2(debug.pause_secs)} once ≥ min; no such pause
+                          → hard cut at max {fmtSecs(debug.cut_threshold_secs)}
                         </span>
                       </div>
                       <div className="dbg-row">
@@ -707,9 +707,9 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
                     <div className="dbg-chunks">
                       {chunks.length === 0 && (
                         <div className="dbg-empty">
-                          no chunks cut yet — the first cut lands at a pause
-                          once the chunk reaches min{" "}
-                          {fmtSecs(debug.min_chunk_secs)}
+                          no chunks cut yet — the first cut lands at a pause of
+                          ≥ {fmtSecs2(debug.pause_secs)} once the chunk reaches
+                          min {fmtSecs(debug.min_chunk_secs)}
                         </div>
                       )}
                       {chunks.map((c) => (

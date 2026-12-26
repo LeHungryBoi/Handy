@@ -604,6 +604,24 @@
         "title": "פיצול שמע ארוך",
         "description": "מפצל הקלטות ארוכות בהפסקות לפני התמלול, מה שבדרך כלל משפר את איכות התמלול. קבצים מתומללים ותמלולים חוזרים ארוכים מפוצלים תמיד."
       },
+      "chunkTiming": {
+        "pause": {
+          "title": "Silence Before Splitting",
+          "description": "How long you must be silent before a pause splits a live chunk. Shorter splits sooner; longer makes fewer, larger chunks."
+        },
+        "min": {
+          "title": "Minimum Chunk Length",
+          "description": "A live chunk is never split before this length (unless the recording ends)."
+        },
+        "target": {
+          "title": "Target Chunk Length",
+          "description": "Preferred chunk length when planning cuts over a finished recording; live cuts split at the pause threshold once the minimum is reached."
+        },
+        "max": {
+          "title": "Maximum Chunk Length",
+          "description": "A live chunk is force-split at this length when no long enough pause has cut it first."
+        }
+      },
       "languageDetection": {
         "title": "הגבלת אוטומטי לשפות שלי",
         "description": "אוטומטי בוחר רק מתוך השפות המועדפות שלך, בעזרת גלאי שפה קטן. כדאי להפעיל אם אוטומטי ממשיך לבחור שפה שאינך מדבר",

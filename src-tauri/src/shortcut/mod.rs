@@ -1429,6 +1429,46 @@ pub fn change_long_form_chunking_setting(app: AppHandle, enabled: bool) -> Resul
 
 #[tauri::command]
 #[specta::specta]
+pub fn change_live_chunk_pause_setting(app: AppHandle, secs: f64) -> Result<(), String> {
+    let (min, max) = settings::LIVE_CHUNK_PAUSE_SECS.into_inner();
+    let mut settings = settings::get_settings(&app);
+    settings.live_chunk_pause_secs = secs.clamp(min, max);
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_live_chunk_target_setting(app: AppHandle, secs: f64) -> Result<(), String> {
+    let (min, max) = settings::LIVE_CHUNK_TARGET_SECS.into_inner();
+    let mut settings = settings::get_settings(&app);
+    settings.live_chunk_target_secs = secs.clamp(min, max);
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_live_chunk_max_setting(app: AppHandle, secs: f64) -> Result<(), String> {
+    let (min, max) = settings::LIVE_CHUNK_MAX_SECS.into_inner();
+    let mut settings = settings::get_settings(&app);
+    settings.live_chunk_max_secs = secs.clamp(min, max);
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_live_chunk_min_setting(app: AppHandle, secs: f64) -> Result<(), String> {
+    let (min, max) = settings::LIVE_CHUNK_MIN_SECS.into_inner();
+    let mut settings = settings::get_settings(&app);
+    settings.live_chunk_min_secs = secs.clamp(min, max);
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn change_vad_backend_setting(app: AppHandle, backend: VadBackend) -> Result<(), String> {
     if settings::get_settings(&app).vad_backend == backend {
         return Ok(());

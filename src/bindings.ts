@@ -407,6 +407,38 @@ async changeLongFormChunkingSetting(enabled: boolean) : Promise<Result<null, str
     else return { status: "error", error: e  as any };
 }
 },
+async changeLiveChunkPauseSetting(secs: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_live_chunk_pause_setting", { secs }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeLiveChunkTargetSetting(secs: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_live_chunk_target_setting", { secs }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeLiveChunkMaxSetting(secs: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_live_chunk_max_setting", { secs }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeLiveChunkMinSetting(secs: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_live_chunk_min_setting", { secs }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changeVadBackendSetting(backend: VadBackend) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_vad_backend_setting", { backend }) };
@@ -1193,7 +1225,12 @@ vad_backend?: VadBackend;
  * degrades on long audio. Independent of `vad_enabled`, which only
  * decides whether silence is dropped from recordings.
  */
-long_form_chunking?: boolean; language_detection?: LanguageDetectionMode; 
+long_form_chunking?: boolean; 
+/**
+ * Live chunking timing, in seconds. Read through
+ * [`AppSettings::live_chunk_profile`], which clamps and orders them.
+ */
+live_chunk_pause_secs?: number; live_chunk_target_secs?: number; live_chunk_max_secs?: number; live_chunk_min_secs?: number; language_detection?: LanguageDetectionMode; 
 /**
  * Seconds of speech the language detector hears (debug). Read through
  * [`AppSettings::language_detection_window_samples`], which clamps it.
@@ -1274,7 +1311,11 @@ mode: string;
 /**
  * Why that decoder was chosen.
  */
-reason: string; model_id: string; arch: string; variant: string; backend: string; device: string; supports_streaming: boolean; supports_long_form: boolean; long_form_chunking: boolean; vad_backend: string; target_secs: number; max_chunk_secs: number; min_chunk_secs: number; lookahead_secs: number; vad_threshold: number; vad_neg_threshold: number; min_speech_ms: number; min_silence_ms: number; speech_pad_ms: number; 
+reason: string; model_id: string; arch: string; variant: string; backend: string; device: string; supports_streaming: boolean; supports_long_form: boolean; long_form_chunking: boolean; vad_backend: string; target_secs: number; max_chunk_secs: number; min_chunk_secs: number; 
+/**
+ * Minimum confirmed pause that cuts a live chunk.
+ */
+pause_secs: number; lookahead_secs: number; vad_threshold: number; vad_neg_threshold: number; min_speech_ms: number; min_silence_ms: number; speech_pad_ms: number; 
 /**
  * Speech recorded so far on the gated (top) timeline: pauses add nothing,
  * so it only advances while the VAD hears speech.

@@ -611,7 +611,7 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
                     return 2;
                 }
             },
-            None => crate::audio_toolkit::chunking::ChunkProfile::LIVE,
+            None => get_settings(app).live_chunk_profile(),
         };
         let report = match tm.bench_live_chunked(&samples, &model_id, profile) {
             Ok(report) => report,
@@ -774,6 +774,10 @@ pub fn run(cli_args: CliArgs) {
             shortcut::change_lazy_stream_close_setting,
             shortcut::change_vad_enabled_setting,
             shortcut::change_long_form_chunking_setting,
+            shortcut::change_live_chunk_pause_setting,
+            shortcut::change_live_chunk_target_setting,
+            shortcut::change_live_chunk_max_setting,
+            shortcut::change_live_chunk_min_setting,
             shortcut::change_vad_backend_setting,
             shortcut::change_filler_word_removal_enabled_setting,
             shortcut::change_chinese_script_setting,

@@ -190,6 +190,14 @@ const settingUpdaters: {
   vad_enabled: (value) => commands.changeVadEnabledSetting(value as boolean),
   long_form_chunking: (value) =>
     commands.changeLongFormChunkingSetting(value as boolean),
+  live_chunk_pause_secs: (value) =>
+    commands.changeLiveChunkPauseSetting(value as number),
+  live_chunk_target_secs: (value) =>
+    commands.changeLiveChunkTargetSetting(value as number),
+  live_chunk_max_secs: (value) =>
+    commands.changeLiveChunkMaxSetting(value as number),
+  live_chunk_min_secs: (value) =>
+    commands.changeLiveChunkMinSetting(value as number),
   vad_backend: async (value) => {
     const result = await commands.changeVadBackendSetting(value as VadBackend);
     if (result.status === "error") {

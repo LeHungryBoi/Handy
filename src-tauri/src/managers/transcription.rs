@@ -1121,13 +1121,14 @@ impl TranscriptionManager {
         settings: &AppSettings,
         debug: debug::DebugReporter,
     ) {
-        use crate::audio_toolkit::chunking::{ChunkProfile, Chunker};
+        use crate::audio_toolkit::chunking::Chunker;
 
         let backend = settings.vad_backend;
+        let profile = settings.live_chunk_profile();
         let app_handle = self.app_handle.clone();
         let mut chunker = Chunker::with_profile(
             Box::new(move || create_detector(backend, &app_handle)),
-            ChunkProfile::LIVE,
+            profile,
         );
         let mut planned_offset = 0usize;
         let mut planned_count = 0u32;

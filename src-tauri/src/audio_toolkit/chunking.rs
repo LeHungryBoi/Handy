@@ -30,11 +30,13 @@ pub struct ChunkProfile {
     pub max_chunk: usize,
     /// No chunk is cut shorter than this (unless the audio runs out).
     pub min_chunk: usize,
-    /// Cut at the first confirmed pause once the chunk reaches `target` (or
-    /// earlier for a pause of `EAGER_PAUSE_SAMPLES`, or at `max_chunk` with no
-    /// pause at all), scoring every frame as it arrives, instead of planning
-    /// cuts over a whole window. Live only: a cut must not wait for audio
-    /// that has not been spoken yet.
+    /// Minimum confirmed pause that cuts a live chunk, in samples. Ignored by
+    /// the batch planner, which scores pauses instead.
+    pub pause: usize,
+    /// Cut at the first confirmed pause of `pause` once the chunk is at least
+    /// `min_chunk`, or at `max_chunk` when no such pause comes, scoring every
+    /// frame as it arrives, instead of planning cuts over a whole window. Live
+    /// only: a cut must not wait for audio that has not been spoken yet.
     pub eager: bool,
 }
 
@@ -45,17 +47,20 @@ impl ChunkProfile {
         target: 30 * RATE,
         max_chunk: 40 * RATE,
         min_chunk: 5 * RATE,
+        pause: 0,
         eager: false,
     };
-    /// Live: cut at the first decent pause after `min_chunk`, so each chunk
-    /// decodes while the user is still speaking (or still paused) and little
-    /// is left to decode when they stop. Longer and less sensitive than the
-    /// original 4/7/1.5 s: natural thinking pauses under a second no longer
-    /// split a chunk, while release-to-text stays under a second per chunk.
+    /// Live: cut at the first long pause once the chunk is at least
+    /// `min_chunk`, so each chunk decodes while the user is still speaking (or
+    /// still paused) and little is left to decode when they stop. Longer and
+    /// less sensitive than the original 4/7/1.5 s: natural pauses under a
+    /// second and a half no longer split a chunk, while release-to-text stays
+    /// close to a second per chunk.
     pub const LIVE: Self = Self {
         target: 6 * RATE,
         max_chunk: 10 * RATE,
         min_chunk: RATE * 5 / 2,
+        pause: EAGER_PAUSE_SAMPLES,
         eager: true,
     };
 
@@ -66,8 +71,15 @@ impl ChunkProfile {
             target: to_samples(target),
             max_chunk: to_samples(max_chunk),
             min_chunk: to_samples(min_chunk),
+            pause: EAGER_PAUSE_SAMPLES,
             eager: true,
         }
+    }
+
+    /// The same profile with a different minimum pause before a live cut.
+    pub fn with_pause(mut self, pause_secs: f64) -> Self {
+        self.pause = (pause_secs.max(0.05) * RATE as f64).round() as usize;
+        self
     }
 }
 
@@ -77,10 +89,10 @@ const NEG_THRESHOLD: f32 = THRESHOLD - 0.15;
 const MIN_SPEECH_SAMPLES: usize = 250 * RATE / 1000;
 const MIN_SILENCE_SAMPLES: usize = 100 * RATE / 1000;
 const SPEECH_PAD_SAMPLES: usize = 30 * RATE / 1000;
-/// Live eager cuts: a pause at least this long cuts a chunk early, before it
-/// reaches the profile's target length. A full second of silence, so a brief
-/// breath or thinking pause mid-sentence does not split the chunk.
-const EAGER_PAUSE_SAMPLES: usize = 1000 * RATE / 1000;
+/// Live eager cuts: a pause at least this long cuts a chunk, before it
+/// reaches the profile's `max_chunk`. A full second and a half of silence,
+/// so a brief breath or thinking pause mid-sentence does not split the chunk.
+const EAGER_PAUSE_SAMPLES: usize = 1500 * RATE / 1000;
 
 /// Chunking thresholds in user-facing units, for the debug overlay.
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +100,8 @@ pub struct ChunkThresholds {
     pub target_secs: f64,
     pub max_chunk_secs: f64,
     pub min_chunk_secs: f64,
+    /// Minimum confirmed pause that cuts a live chunk.
+    pub pause_secs: f64,
     /// Audio past a cut's window that must be scored before the cut is final
     /// (always the minimum chunk length).
     pub lookahead_secs: f64,
@@ -105,6 +119,7 @@ pub fn thresholds(profile: ChunkProfile) -> ChunkThresholds {
         target_secs: profile.target as f64 / RATE as f64,
         max_chunk_secs: profile.max_chunk as f64 / RATE as f64,
         min_chunk_secs: profile.min_chunk as f64 / RATE as f64,
+        pause_secs: profile.pause as f64 / RATE as f64,
         lookahead_secs: profile.min_chunk as f64 / RATE as f64,
         vad_threshold: THRESHOLD,
         vad_neg_threshold: NEG_THRESHOLD,
@@ -416,11 +431,11 @@ impl Chunker {
     }
 
     /// Live cuts: score every frame as it arrives, so the VAD view and the
-    /// pause tracking are real-time, and cut at the first confirmed pause once
-    /// the pending chunk is long enough (`target`, or `EAGER_PAUSE_SAMPLES`
-    /// earlier), or at `max_chunk` when no pause comes. A pause is cut as soon
-    /// as the VAD confirms it, so the chunk decodes while the user is still
-    /// quiet instead of waiting for speech to resume.
+    /// pause tracking are real-time, and cut at the first confirmed pause of
+    /// the profile's `pause` once the pending chunk is at least `min_chunk`,
+    /// or at `max_chunk` when no long pause comes. A pause is cut as soon as
+    /// the VAD confirms it, so the chunk decodes while the user is still quiet
+    /// instead of waiting for speech to resume.
     fn push_eager(&mut self) -> Vec<Vec<f32>> {
         let mut chunks = Vec::new();
         loop {
@@ -451,9 +466,7 @@ impl Chunker {
                 .map(|segment| segment.end);
             let pause_cut = speech_end.and_then(|end| {
                 let gap = scored.saturating_sub(end);
-                (gap > 0
-                    && pending >= min
-                    && (pending >= self.profile.target || gap >= EAGER_PAUSE_SAMPLES))
+                (gap >= self.profile.pause && pending >= min)
                     .then(|| (end + gap / 2).max(self.start + min).min(scored))
             });
             let cut = match pause_cut {
@@ -834,8 +847,9 @@ mod tests {
     }
 
     #[test]
-    fn live_profile_cuts_near_target_and_stays_within_max() {
-        // Speech with half-second pauses every 6 s.
+    fn live_profile_hard_cuts_at_max_without_a_long_pause() {
+        // Speech with half-second pauses every 6 s: no pause reaches the
+        // 1.5 s eager-pause threshold, so chunks are the 10 s hard cuts.
         let pauses: Vec<(f64, f64)> = (1..=6)
             .map(|k| (k as f64 * 6.0 - 0.5, k as f64 * 6.0))
             .collect();
@@ -862,39 +876,96 @@ mod tests {
             }
             live.extend(out);
         }
-        // The first chunk is handed over once it reaches the profile's target
-        // (6 s) at the pause, long before the 40 s clip ends, and the rest
-        // follow during recording — no need to wait for speech to resume.
+        // The first chunk is handed over at the profile's max (10 s), long
+        // before the 40 s clip ends, and the rest follow during recording.
         let first_cut_at = first_cut_at.expect("a cut while recording");
         assert!(
-            (6.0..=6.5).contains(&first_cut_at),
+            (10.0..=10.1).contains(&first_cut_at),
             "first cut at {first_cut_at}s"
         );
-        let before_end = live.len();
-        assert!(before_end >= 5, "only {before_end} chunks before the end");
         live.extend(chunker.finish());
         let secs: Vec<f64> = lengths(&live)
             .iter()
             .map(|&n| n as f64 / RATE as f64)
             .collect();
-        // Every chunk stays within the live profile's max (10 s), and the cuts
-        // land in the pauses once the chunk reaches the target.
-        assert!(secs.iter().all(|&s| s <= 10.05), "{secs:?}");
+        assert_eq!(live.len(), 4, "{secs:?}");
+        assert!(
+            secs.iter().all(|&s| (9.95..=10.05).contains(&s)),
+            "{secs:?}"
+        );
         assert_eq!(live.concat(), pcm, "every sample once, in order");
     }
 
     #[test]
-    fn live_ignores_brief_pauses_before_target() {
-        // A half-second pause in the middle of speech used to cut early
-        // (300 ms pause threshold): the chunk must stay together until the
-        // target is reached or a full second of silence passes.
-        let pcm = clip(&probs_with_pauses(7.5, &[(4.0, 4.5)]));
+    fn live_pause_threshold_is_configurable() {
+        // The same speech with a 0.5 s custom pause threshold cuts at a one
+        // second pause instead of waiting for the default 1.5 s or the 10 s
+        // max.
+        let pcm = clip(&probs_with_pauses(9.0, &[(4.0, 5.0)]));
+        let profile = ChunkProfile::LIVE.with_pause(0.5);
+        let mut chunker = Chunker::with_profile(
+            Box::new(|| {
+                Ok(Box::new(ScriptedScorer {
+                    scored: Arc::new(AtomicUsize::new(0)),
+                    calls: 0,
+                    fail_on: None,
+                }) as Box<dyn SpeechScorer>)
+            }),
+            profile,
+        );
+        let mut live = Vec::new();
+        for piece in pcm.chunks(FRAME) {
+            live.extend(chunker.push(piece));
+        }
+        assert_eq!(
+            live.len(),
+            1,
+            "cuts at the 1 s pause with a 0.5 s threshold"
+        );
+        let first = live[0].len() as f64 / RATE as f64;
+        assert!(
+            (4.2..=4.4).contains(&first),
+            "first chunk is {first}s, expected the pause midpoint (4.25 s)"
+        );
+        live.extend(chunker.finish());
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn live_cuts_at_a_one_and_a_half_second_pause() {
+        // Four seconds of speech, two seconds of silence, then speech again:
+        // the 1.5 s pause cuts the first chunk at the pause midpoint (4.75 s).
+        let pcm = clip(&probs_with_pauses(9.0, &[(4.0, 6.0)]));
         let mut chunker = live_chunker();
         let mut live = Vec::new();
         for frame in pcm.chunks(FRAME) {
             live.extend(chunker.push(frame));
         }
-        assert!(live.is_empty(), "brief pause must not cut before target");
+        assert_eq!(live.len(), 1, "cut while recording at the long pause");
+        let first = live[0].len() as f64 / RATE as f64;
+        assert!(
+            (4.7..=4.9).contains(&first),
+            "first chunk is {first}s, expected the pause midpoint"
+        );
+        live.extend(chunker.finish());
+        assert_eq!(live.len(), 2, "the remaining speech is the last chunk");
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn live_ignores_brief_pauses_under_one_and_a_half_seconds() {
+        // A one-second pause in the middle of speech used to cut (300 ms
+        // threshold); now only silence of at least 1.5 s cuts before max.
+        let pcm = clip(&probs_with_pauses(8.0, &[(4.0, 5.0)]));
+        let mut chunker = live_chunker();
+        let mut live = Vec::new();
+        for frame in pcm.chunks(FRAME) {
+            live.extend(chunker.push(frame));
+        }
+        assert!(
+            live.is_empty(),
+            "a one-second pause must not cut before max"
+        );
         live.extend(chunker.finish());
         assert_eq!(lengths(&live), vec![pcm.len()]);
         assert_eq!(live.concat(), pcm, "every sample once, in order");
@@ -916,8 +987,8 @@ mod tests {
         live.extend(chunker.finish());
         assert_eq!(live.len(), 1, "trailing silence is not a chunk");
         assert!(
-            (s(2.5)..=s(2.6)).contains(&live[0].len()),
-            "the cut chunk keeps the speech and half the pause, got {}",
+            (s(2.7)..=s(2.8)).contains(&live[0].len()),
+            "the cut chunk keeps the speech and half the 1.5 s pause, got {}",
             live[0].len()
         );
         assert_eq!(
@@ -945,7 +1016,7 @@ mod tests {
     fn live_does_not_cut_leading_silence_at_a_pause() {
         let mut pcm = clip(&vec![0.0; s(5.0) / FRAME]);
         pcm.extend(clip(&vec![1.0; s(2.0) / FRAME]));
-        pcm.extend(clip(&vec![0.0; s(1.0) / FRAME]));
+        pcm.extend(clip(&vec![0.0; s(2.0) / FRAME]));
         let mut chunker = live_chunker();
         let mut live = Vec::new();
         for frame in pcm.chunks(FRAME) {

@@ -294,23 +294,32 @@ fn vad_stats(
     })
 }
 
-/// Parses `target,max,min` seconds into a chunking profile.
+/// Parses `target,max,min[,pause]` seconds into a chunking profile. The
+/// optional pause defaults to the built-in live pause (1.5 s).
 pub fn parse_chunk_profile(spec: &str) -> Result<ChunkProfile> {
     let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
-    if parts.len() != 3 {
-        anyhow::bail!("expected TARGET,MAX,MIN seconds, e.g. 6,10,2 (got '{spec}')");
+    if parts.len() != 3 && parts.len() != 4 {
+        anyhow::bail!("expected TARGET,MAX,MIN[,PAUSE] seconds, e.g. 6,10,2.5,1.5 (got '{spec}')");
     }
-    let mut secs = [0f64; 3];
+    let mut secs = [0f64; 4];
     for (slot, part) in secs.iter_mut().zip(&parts) {
         *slot = part
             .parse::<f64>()
             .map_err(|_| anyhow::anyhow!("not a number of seconds: '{part}'"))?;
     }
-    let [target, max_chunk, min_chunk] = secs;
+    let [target, max_chunk, min_chunk, pause] = secs;
     if !(min_chunk > 0.0 && target >= min_chunk && max_chunk >= target) {
         anyhow::bail!("need 0 < MIN <= TARGET <= MAX (got {spec})");
     }
-    Ok(ChunkProfile::from_secs(target, max_chunk, min_chunk))
+    let profile = ChunkProfile::from_secs(target, max_chunk, min_chunk);
+    Ok(if parts.len() == 4 {
+        if !(pause > 0.0) {
+            anyhow::bail!("PAUSE must be a positive number of seconds (got {spec})");
+        }
+        profile.with_pause(pause)
+    } else {
+        profile
+    })
 }
 
 /// Prints the report for the headless `--bench-live` path.
