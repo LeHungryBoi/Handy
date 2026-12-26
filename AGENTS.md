@@ -2,6 +2,8 @@
 
 This file provides guidance to AI coding assistants working with code in this repository.
 
+keep user in the loop, and always give report before working.
+
 ## Development Commands
 
 **Prerequisites:**
