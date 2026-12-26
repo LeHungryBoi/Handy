@@ -661,11 +661,11 @@ fn default_live_chunk_pause_secs() -> f64 {
 }
 
 fn default_live_chunk_target_secs() -> f64 {
-    6.0
+    12.0
 }
 
 fn default_live_chunk_max_secs() -> f64 {
-    10.0
+    25.0
 }
 
 fn default_live_chunk_min_secs() -> f64 {
@@ -1781,10 +1781,11 @@ mod tests {
         const RATE: usize = 16_000;
         let defaults = get_default_settings();
         let profile = defaults.live_chunk_profile();
-        assert_eq!(profile.target, 6 * RATE);
-        assert_eq!(profile.max_chunk, 10 * RATE);
+        assert_eq!(profile.target, 12 * RATE);
+        assert_eq!(profile.max_chunk, 25 * RATE);
         assert_eq!(profile.min_chunk, 5 * RATE / 2);
         assert_eq!(profile.pause, 3 * RATE / 2);
+        assert_eq!(profile.hard_cut_lookback, 3 * RATE);
         assert!(profile.eager);
 
         let mut settings = defaults;

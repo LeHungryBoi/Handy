@@ -73,6 +73,8 @@ pub struct ProfileBench {
     pub target_secs: f64,
     pub max_chunk_secs: f64,
     pub min_chunk_secs: f64,
+    pub pause_secs: f64,
+    pub hard_cut_lookback_secs: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -200,6 +202,8 @@ impl TranscriptionManager {
                 target_secs: thresholds.target_secs,
                 max_chunk_secs: thresholds.max_chunk_secs,
                 min_chunk_secs: thresholds.min_chunk_secs,
+                pause_secs: thresholds.pause_secs,
+                hard_cut_lookback_secs: profile.hard_cut_lookback as f64 / RATE,
             },
             audio: audio_stats,
             vad,
@@ -294,32 +298,41 @@ fn vad_stats(
     })
 }
 
-/// Parses `target,max,min[,pause]` seconds into a chunking profile. The
-/// optional pause defaults to the built-in live pause (1.5 s).
+/// Parses `target,max,min[,pause[,lookback]]` seconds into a chunking profile.
+/// Optional `pause` defaults to the profile's pause, optional `lookback` (the
+/// hard-cut pause/quiet-snap window before `max`; `0` cuts at exact `max`) to
+/// the profile's hard-cut lookback.
 pub fn parse_chunk_profile(spec: &str) -> Result<ChunkProfile> {
     let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
-    if parts.len() != 3 && parts.len() != 4 {
-        anyhow::bail!("expected TARGET,MAX,MIN[,PAUSE] seconds, e.g. 6,10,2.5,1.5 (got '{spec}')");
+    if !(3..=5).contains(&parts.len()) {
+        anyhow::bail!(
+            "expected TARGET,MAX,MIN[,PAUSE[,LOOKBACK]] seconds, e.g. 12,25,2.5,1.5 (got '{spec}')"
+        );
     }
-    let mut secs = [0f64; 4];
+    let mut secs = [0f64; 5];
     for (slot, part) in secs.iter_mut().zip(&parts) {
         *slot = part
             .parse::<f64>()
             .map_err(|_| anyhow::anyhow!("not a number of seconds: '{part}'"))?;
     }
-    let [target, max_chunk, min_chunk, pause] = secs;
+    let [target, max_chunk, min_chunk, pause, lookback] = secs;
     if !(min_chunk > 0.0 && target >= min_chunk && max_chunk >= target) {
         anyhow::bail!("need 0 < MIN <= TARGET <= MAX (got {spec})");
     }
-    let profile = ChunkProfile::from_secs(target, max_chunk, min_chunk);
-    Ok(if parts.len() == 4 {
-        if !(pause > 0.0) {
-            anyhow::bail!("PAUSE must be a positive number of seconds (got {spec})");
-        }
-        profile.with_pause(pause)
-    } else {
-        profile
-    })
+    if parts.len() >= 4 && (pause <= 0.0 || pause.is_nan()) {
+        anyhow::bail!("PAUSE must be a positive number of seconds (got {spec})");
+    }
+    if parts.len() == 5 && (lookback < 0.0 || lookback.is_nan()) {
+        anyhow::bail!("LOOKBACK must be >= 0 seconds (got {spec})");
+    }
+    let mut profile = ChunkProfile::from_secs(target, max_chunk, min_chunk);
+    if parts.len() >= 4 {
+        profile = profile.with_pause(pause);
+    }
+    if parts.len() == 5 {
+        profile = profile.with_hard_cut_lookback(lookback);
+    }
+    Ok(profile)
 }
 
 /// Prints the report for the headless `--bench-live` path.
@@ -380,4 +393,32 @@ pub fn print_report(report: &LiveBenchReport) {
         report.finish_after_release_secs,
     );
     println!("text: {}", report.text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_chunk_profile;
+
+    const RATE: f64 = 16_000.0;
+
+    #[test]
+    fn chunk_profile_spec_accepts_optional_pause_and_lookback() {
+        let three = parse_chunk_profile("12,25,2.5").unwrap();
+        assert_eq!(three.pause as f64 / RATE, 1.5);
+        assert_eq!(three.hard_cut_lookback as f64 / RATE, 3.0);
+
+        let four = parse_chunk_profile("12,25,2.5,0.8").unwrap();
+        assert_eq!(four.pause as f64 / RATE, 0.8);
+        assert_eq!(four.hard_cut_lookback as f64 / RATE, 3.0);
+
+        let five = parse_chunk_profile("6,25,2.5,1.5,0").unwrap();
+        assert_eq!(five.hard_cut_lookback, 0);
+        assert_eq!(five.max_chunk as f64 / RATE, 25.0);
+
+        assert!(parse_chunk_profile("12,25,2.5,NaN").is_err());
+        assert!(parse_chunk_profile("12,25,2.5,1.5,NaN").is_err());
+        assert!(parse_chunk_profile("12,25,2.5,1.5,-1").is_err());
+        assert!(parse_chunk_profile("2,25,6").is_err(), "min > target");
+        assert!(parse_chunk_profile("12,25").is_err());
+    }
 }

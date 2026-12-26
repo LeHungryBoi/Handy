@@ -48,7 +48,7 @@ export const ChunkTiming: React.FC<ChunkTimingProps> = ({
         formatValue={formatSeconds}
       />
       <Slider
-        value={settings?.live_chunk_target_secs ?? 6}
+        value={settings?.live_chunk_target_secs ?? 12}
         onChange={(value) => updateSetting("live_chunk_target_secs", value)}
         onReset={() => resetSetting("live_chunk_target_secs")}
         isResetting={isUpdating("live_chunk_target_secs")}
@@ -62,7 +62,7 @@ export const ChunkTiming: React.FC<ChunkTimingProps> = ({
         formatValue={formatSeconds}
       />
       <Slider
-        value={settings?.live_chunk_max_secs ?? 10}
+        value={settings?.live_chunk_max_secs ?? 25}
         onChange={(value) => updateSetting("live_chunk_max_secs", value)}
         onReset={() => resetSetting("live_chunk_max_secs")}
         isResetting={isUpdating("live_chunk_max_secs")}

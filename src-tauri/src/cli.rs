@@ -70,8 +70,8 @@ pub struct CliArgs {
     pub bench_live: bool,
 
     /// Override the live chunking profile for --bench-live, as
-    /// TARGET,MAX,MIN[,PAUSE] seconds (default: the chunk timing settings,
-    /// 6,10,2.5,1.5).
+    /// TARGET,MAX,MIN[,PAUSE[,LOOKBACK]] seconds (default: the chunk timing
+    /// settings, 12,25,2.5,1.5).
     #[arg(long, value_name = "TARGET,MAX,MIN")]
     pub chunk_secs: Option<String>,
 

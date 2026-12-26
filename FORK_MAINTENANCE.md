@@ -36,7 +36,8 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
 
 | Commit      | Subject                                                                                | What it does / why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Main files                                                                                                                                                                                                                                                                                                                                                                              |
 | ----------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| this commit | `feat(live): make chunk timing settings configurable (default 1.5 s pause)`            | Live chunk timing is now four persisted `AppSettings` fields — `live_chunk_pause_secs` (1.5 s), `live_chunk_target_secs` (6 s), `live_chunk_max_secs` (10 s), `live_chunk_min_secs` (2.5 s) — clamped/ordered by `AppSettings::live_chunk_profile()` and read on every recording, so changing them needs no rebuild or restart. Added sliders in Settings → Advanced → Transcription (`ChunkTiming.tsx`) with four `change_live_chunk_*_setting` commands, `--chunk-secs TARGET,MAX,MIN[,PAUSE]` for the benchmark, and a `pause_secs` field on the debug event/overlay thresholds. Also finishes the 1.5 s pause rule: a pause cut now requires the profile's pause threshold (no `pending >= target` shortcut), so a 1 s pause never cuts a live chunk.                                                                                              | `src-tauri/src/{settings.rs,shortcut/mod.rs,lib.rs,cli.rs,audio_toolkit/chunking.rs,managers/transcription/{live,debug,bench}.rs,managers/transcription.rs}`, `src/components/settings/{ChunkTiming.tsx,advanced/AdvancedSettings.tsx}`, `src/stores/settingsStore.ts`, `src/overlay/DebugOverlay.tsx`, `src/bindings.ts`, `src/i18n/locales/*/translation.json`, `FORK_MAINTENANCE.md` |
+| this commit | `fix(live): tune live chunking on real recordings (25 s max, pause-snapped hard cuts)` | Defaults now `target=12`, `max=25`, `min=2.5`, `pause=1.5` s (was 6/10/2.5/1.5). On 92 saved recordings (1350 s, earshot VAD), confirmed VAD pauses max out at 0.788 s so a 1.5 s pause threshold never fires and the old default made 100% of non-final cuts blind 10 s hard cuts (WER 2.67% vs whole-clip decode, 2 trailing "Thank you." hallucinations). Eager hard cuts now snap back up to 3 s (`hard_cut_lookback` / `hard_cut_point`) to the latest pause midpoint with gap ≥120 ms (or quietest 3-frame peak window, ties nearest max), and `finish()` keeps a tail after a cut only with ≥250 ms (`MIN_SPEECH_SAMPLES`) speech overlap (`has_speech_after`) instead of `segment.end > start` (tripped by 30 ms speech pad). `--chunk-secs` accepts optional 5th `LOOKBACK`; `--bench-live` JSON `profile` adds `pause_secs` and `hard_cut_lookback_secs`. Result: WER 0.39% vs whole-clip (macro 0.10%, 0 files >10% WER, 0 "Thank you."), 113 chunks avg 11.95 s, release mean 0.661 s / p95 1.327 s / max 1.568 s (vs 1.841 s), backlog max 0.00 s. | `src-tauri/src/{settings.rs,cli.rs,audio_toolkit/chunking.rs,managers/transcription/bench.rs}`, `src/components/settings/ChunkTiming.tsx`, `src/i18n/locales/{en,zh}/translation.json`, `FORK_MAINTENANCE.md` |
+| `1b792408`  | `feat(live): make chunk timing settings configurable (default 1.5 s pause)`            | Live chunk timing is now four persisted `AppSettings` fields — `live_chunk_pause_secs` (1.5 s), `live_chunk_target_secs` (6 s), `live_chunk_max_secs` (10 s), `live_chunk_min_secs` (2.5 s) — clamped/ordered by `AppSettings::live_chunk_profile()` and read on every recording, so changing them needs no rebuild or restart. Added sliders in Settings → Advanced → Transcription (`ChunkTiming.tsx`) with four `change_live_chunk_*_setting` commands, `--chunk-secs TARGET,MAX,MIN[,PAUSE]` for the benchmark, and a `pause_secs` field on the debug event/overlay thresholds. Also finishes the 1.5 s pause rule: a pause cut now requires the profile's pause threshold (no `pending >= target` shortcut), so a 1 s pause never cuts a live chunk.                                                                                              | `src-tauri/src/{settings.rs,shortcut/mod.rs,lib.rs,cli.rs,audio_toolkit/chunking.rs,managers/transcription/{live,debug,bench}.rs,managers/transcription.rs}`, `src/components/settings/{ChunkTiming.tsx,advanced/AdvancedSettings.tsx}`, `src/stores/settingsStore.ts`, `src/overlay/DebugOverlay.tsx`, `src/bindings.ts`, `src/i18n/locales/*/translation.json`, `FORK_MAINTENANCE.md` |
 | `6d7f9eee`  | `fix(live): relax pause chunking and drop trailing silence chunks`                     | Live `LIVE` profile relaxed from 4/7/1.5 s to 6/10/2.5 s (target/max/min) and the early-pause threshold from 300 ms to 1 s, so brief thinking pauses no longer split chunks and chunks are longer. In eager `finish()`, a tail after a cut with no confirmed speech segment (the rest of the pause that cut the previous chunk, or pre-close silence) is dropped instead of decoded as its own chunk: Cohere Nano transcribed those 0.2–0.3 s silence-only tails as "Thank you." (and occasionally "Okay."), and dropping them removes the hallucination at the source. Dropped samples remain counted in `samples()`.                                                                                                                                                                                                                                 | `src-tauri/src/audio_toolkit/chunking.rs`, `managers/transcription/policy.rs`, `cli.rs`, `FORK_MAINTENANCE.md`                                                                                                                                                                                                                                                                          |
 | `f2a69143`  | `feat(pasteboard): add session-only Handy pasteboard with shortcut picker`             | Adds Handy's own pasteboard: an in-memory list of recent dictation texts (no audio, never written to disk, gone when Handy quits), separate from the system clipboard and from History. Every finished dictation with non-empty final text is recorded (deduped against the newest entry, capped at 50). A new `pasteboard` shortcut binding (default `ctrl+shift+f9` on Windows, `option+shift+f9` on macOS, `ctrl+alt+shift+f9` on Linux) opens/toggles a small always-on-top picker window (`pasteboard`); choosing an entry (click, ↑/↓ + Enter) hides the picker, hands focus back to the previously focused window, and types the transcript with the direct-typing path (`clipboard::type_text_direct`), so the system clipboard is never touched. Esc or the shortcut again closes the picker. The shortcut is editable in Settings → General. | `src-tauri/src/pasteboard.rs` (new), `src-tauri/src/actions.rs`, `src-tauri/src/clipboard.rs`, `src-tauri/src/settings.rs`, `src-tauri/src/lib.rs`, `src-tauri/capabilities/default.json`, `src/pasteboard/*` (new), `vite.config.ts`, `src/components/settings/general/GeneralSettings.tsx`, `src/bindings.ts`, `src/i18n/locales/*/translation.json`, `FORK_MAINTENANCE.md`           |
 | `b3582446`  | `fix(debug): keep top timeline and VAD state live while a chunk decodes`               | `AudioClock` now keeps every scored frame of the recording (peaks + probs; the 12 s raw window is the tail of those vectors). The gated top timeline, playhead, waveform, VAD now/speech/silence/pause fields and the growing pending tail are computed from the clock's own VAD on both `audio_tick` (audio delivery thread) and worker snapshots, so the debug overlay stays live while the decode worker is busy and the chunker is behind its queue; only chunk cuts/chunk entries still wait for the chunker. Falls back to the chunker's frames if the clock VAD was never attached.                                                                                                                                                                                                                                                             | `src-tauri/src/managers/transcription/debug.rs`, `FORK_MAINTENANCE.md`                                                                                                                                                                                                                                                                                                                  |
@@ -110,7 +111,7 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
   modified by the fork): `live_decode` → `Stream` if streaming; `Chunked` if
   `long_form_chunking` ON for **any** non-streaming model, including native long-form
   ones; otherwise `None` (nothing until release, then batch). The live decode always
-  uses `ChunkProfile::LIVE` (6/10/2.5 s, 1.5 s pause, eager). `batch_decode` is
+  uses `AppSettings::live_chunk_profile()` (defaults `ChunkProfile::LIVE`, 12/25/2.5 s with a 1.5 s pause, eager). `batch_decode` is
   unchanged: long-form
   and streaming models decode a clip in one run (`Whole`), only non-long-form
   non-streaming models get batch `Chunked` (30/40/5). Upstream's original rule skipped
@@ -122,23 +123,27 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
 ### Eager live chunking
 
 - `src-tauri/src/audio_toolkit/chunking.rs`: `ChunkProfile::BATCH` = 30/40/5 s
-  (`eager: false`); `LIVE` = 6/10/2.5 s with a 1.5 s pause (`eager: true`);
-  `from_secs(target, max, min)` is eager with the default 1.5 s pause and
-  `with_pause(secs)` overrides it. Live decoding uses
-  `AppSettings::live_chunk_profile()` (all `LIVE` timings are settings, see below).
+  (`eager: false`); `LIVE` = 12/25/2.5 s (target/max/min) with a 1.5 s pause and
+  3 s hard-cut lookback (`eager: true`); `from_secs(target, max, min)` is eager
+  with the default 1.5 s pause and 3 s lookback; `with_pause(secs)` and
+  `with_hard_cut_lookback(secs)` (`0` = exact hard cut) override them. Live
+  decoding uses `AppSettings::live_chunk_profile()` (timings from settings;
+  lookback is the 3 s `EAGER_HARD_CUT_LOOKBACK_SAMPLES` constant).
 - Eager cut rules (`Chunker::push_eager`): score per frame; cut at the trailing
   confirmed pause (midpoint of the pause after the current chunk's last speech
-  segment) once `pending >= min` and the gap is `>= profile.pause`; otherwise
-  hard-cut at `start + max` when `pending >= max`. `finish()` emits the remaining
-  tail as the last chunk, except a tail after a cut with no confirmed speech
-  segment, which is dropped instead of decoded (see below). With the default
-  profile: a 2.5 s+ utterance followed by a 1.5 s pause cuts at the pause midpoint;
-  a pause shorter than 1.5 s never cuts, even after 6 s; speaking without a 1.5 s
-  pause is hard-cut every 10 s. `target` (6 s) is still used by batch `plan_cuts`
-  and shown in the overlay's thresholds, but no longer triggers an eager pause cut.
+  segment) once `pending >= min` and the gap is `>= profile.pause`. Otherwise
+  once `pending >= max` (`hard_cut_point`): within `[max - hard_cut_lookback, max]`
+  cut at the latest pause midpoint whose gap is ≥120 ms (`HARD_CUT_MIN_GAP_SAMPLES`);
+  if no such pause exists, cut at the quietest VAD frame by 3-frame mean peak
+  (ties go to the point nearest `max`); with lookback 0, cut at exact `start + max`.
+  `finish()` emits the remaining tail as the last chunk unless it is
+  speechless/sliver-only after a cut (see below). With default settings: a 1.5 s
+  confirmed pause after ≥2.5 s cuts at the pause midpoint; shorter pauses never
+  cut early; speech without a 1.5 s pause cuts near 25 s on a natural pause.
+  `target` (12 s) is only used by batch `plan_cuts` and shown in thresholds.
 - Live chunk timing settings (no rebuild needed): `live_chunk_pause_secs`
   (`0.3..=3.0`, default 1.5), `live_chunk_min_secs` (`1..=5`, 2.5),
-  `live_chunk_target_secs` (`2..=15`, 6), `live_chunk_max_secs` (`4..=25`, 10) in
+  `live_chunk_target_secs` (`2..=15`, 12), `live_chunk_max_secs` (`4..=25`, 25) in
   `settings.rs`; `AppSettings::live_chunk_profile()` clamps each and orders
   `min <= target <= max` for hand-edited stores. Sliders in Settings → Advanced →
   Transcription (`ChunkTiming.tsx`, i18n `settings.advanced.chunkTiming.*`),
@@ -148,13 +153,14 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
   the next recording, and the debug overlay shows `pause_secs` with the other
   thresholds.
 - Trailing-silence drop: in eager `finish()`, when `start > 0` (a chunk was already
-  cut) and the remaining scored tail has no speech segment (`has_speech_after`), the
-  tail is not emitted as a chunk — it is typically the second half of the pause that
-  cut the previous chunk, or silence before release. Cohere Nano decoded those
-  0.15–0.3 s tails as "Thank you." (or "Okay."); skipping them removes the
-  hallucination. `samples()` still counts the dropped audio so the whole-recording
-  check in `live.rs` passes; a clip with no cuts at all (`start == 0`) is never
-  dropped.
+  cut) and `has_speech_after` finds less than `MIN_SPEECH_SAMPLES` (250 ms) of
+  overlap with speech segments after `start`, the tail is not emitted as a chunk.
+  Earlier it only checked `segment.end > start`, which the 30 ms `SPEECH_PAD` on
+  segment ends tripped on 0.11–0.6 s silence tails after a hard cut: Cohere Nano
+  decoded those tails as "Thank you.". Skipping them (and avoiding sliver tails
+  via hard-cut lookback) removes the hallucination. `samples()` still counts the
+  dropped audio so the whole-recording check in `live.rs` passes; a clip with no
+  cuts at all (`start == 0`) is never dropped.
 - `thresholds(profile)` feeds the overlay and benchmark; `bench_live_chunked` uses the
   same chunker.
 
@@ -164,13 +170,14 @@ Baseline: `cbde284e` = `upstream/main` at fork point.
   `src-tauri/src/managers/transcription/bench.rs`.
 - Headless flags run as their own instance (single-instance forwarding is skipped):
   `-f/--transcribe-file WAV`, `--model ID`, `--device-index N`, `--list-devices`,
-  `--list-models`, `--repeat N`, `--bench-live`, `--chunk-secs TARGET,MAX,MIN`,
+  `--list-models`, `--repeat N`, `--bench-live`, `--chunk-secs TARGET,MAX,MIN[,PAUSE[,LOOKBACK]]`,
   `--json`. Stdout is clean; logs go to stderr.
 - `-f` without `--bench-live` runs the batch path (`batch_decode` → `Whole` for
   long-form models, `Chunked` otherwise). `--bench-live` simulates the live eager
   chunked path with a simulated clock; default profile is the current chunk timing
-  settings (defaults 6/10/2.5/1.5), overridable with `--chunk-secs TARGET,MAX,MIN[,PAUSE]`
-  for experiments.
+  settings (defaults 12/25/2.5/1.5), overridable with `--chunk-secs TARGET,MAX,MIN[,PAUSE[,LOOKBACK]]`
+  for experiments (`LOOKBACK` defaults to 3 s, `0` forces exact-max hard cuts).
+  JSON `profile` includes `pause_secs` and `hard_cut_lookback_secs`.
 - On Windows the release exe is a GUI-subsystem binary: capture output with
   `Start-Process -Wait -RedirectStandardOutput/...`, not a bare `&` pipeline.
 - Dev data dir: `APPDATA=D:\IDE\UserData\AppData\Roaming` (settings, history,
@@ -247,6 +254,44 @@ status` rather than trusting this line.
   `sponsor-images/*` entries skip-worktree as above, and confirming `git status` is
   clean (`working tree clean`, `99% of tracked files present`). Local config also has
   `index.sparse=false`.
+
+### Full-corpus live chunking tuning (2026-12-26, Cohere Nano Q8_0, earshot VAD)
+
+92 saved recordings (1349.9 s total, median 8.9 s, max 101.8 s; 3542 reference words).
+Reference = whole-clip batch decode (`-f --json`); live profiles scored via
+`--bench-live --json` on the same Vulkan build, filler words stripped in WER
+normalization. Decodes are deterministic for identical chunk boundaries (0/92
+text diffs between solo and subset-seeded runs of the same profile). Key acoustic
+finding: earshot confirmed pauses (post 30 ms pad, 100 ms min silence, NEG threshold
+0.35) have max **0.788 s** on this mic (~4.7/min ≥0.5 s, 0 ≥0.8 s), and Silero also
+maxes out around 0.87 s — so a 1.5 s pause threshold never cuts mid-recording and
+only chunk length / hard-cut placement drive live behavior. Chosen default:
+`12/25/2.5` target/max/min, `pause=1.5`, hard-cut lookback `3 s`.
+
+| Live profile (target/max/min, pause, lookback) | Corpus WER vs whole-clip | Macro WER | Files >10% WER | Trailing "Thank you." | Chunks (avg s) | Non-exact hard cuts / non-final | Release mean / p95 / max (s) | Stale max (s) | Max backlog (s) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 6/10/2.5, pause 1.5 (previous default) | 2.67% | 1.84% | 5 | 2 | 185 (7.30) | 93/93 (100%, all exact 10 s) | 0.398 / 0.618 / 1.841 | 1.841 | 0.35 |
+| 6/12/2.5, pause 1.5, no lookback | 2.03% | 1.11% | 2 | 1 (0.11 s tail) | 160 (8.44) | 68/68 (100%) | 0.488 / 0.849 / 0.979 | 1.024 | 0.75 |
+| 6/15/2.5, pause 1.5, no lookback | 1.52% | 0.88% | 2 | 1 (0.60 s tail) | 143 (9.44) | 51/51 (100%) | 0.513 / 0.948 / 1.422 | 1.422 | 0.31 |
+| 6/20/2.5, pause 1.5, lookback 0 | 0.92% | — | 0 | 0 | 126 (10.71) | 34/34 (100%) | 0.540 / 1.102 / 1.245 | 1.572 | 0.00 |
+| 6/20/2.5, pause 1.5, lookback 3 | 1.10% | 0.45% | 0 | 0 | 126 (10.71) | 0/34 blind hard cuts; snapped to pauses | 0.578 / 1.041 / 1.205 | 1.475 | 0.00 |
+| **12/25/2.5, pause 1.5, lookback 3 (chosen)** | **0.39%** | **0.10%** | **0** | **0** | **113 (11.95)** | **2/21 near max; rest at pauses** | **0.661 / 1.327 / 1.568** | **1.593** | **0.00** |
+| 6/25/2.5, pause 1.5, lookback 0 (+ tail fix) | 0.42% | — | 0 | 0 | 112 | 20/20 | — (subset run) | — | — |
+| 6/30/2.5, pause 1.5, lookback 3 (exploratory) | 0.34% | — | 0 | 0 | 107 | — | — (parallel subset run; beyond UI max 25) | — | — |
+
+Note: `target` does not affect eager live cuts (only `min/max/pause/lookback` do).
+The 20 s and 25 s rows were benchmarked with `target=6`; `target=12` is set as the
+default so the displayed target sits sensibly between min (2.5 s) and max (25 s).
+
+Why `max=25` + 3 s lookback beats lower `pause` or larger `max`: Cohere Nano is a
+native long-form model, so fewer, longer chunks converge to whole-clip accuracy
+(total decode also drops 94.2 → 88.8 s). Lowering `pause` to 0.5–0.7 s would cut on
+ordinary breaths/short pauses (~3–5/min), contradicting the user's "less aggressive,
+~1.5 s silence" preference; with lookback 3 s, cuts still happen near 25 s (median
+~24.1 s) but at real pause midpoints instead of mid-word, and tails left to release
+decode cleanly. `max=30` gains only 0.06 pp WER while pushing chunks toward the
+30–40 s degradation zone and requiring a wider UI clamp. `pause` stays 1.5 s (user
+preference; keeps user's `earshot` backend untouched).
 
 ## Benchmark notes (2026-12-25, RX 580 Vulkan, clip 152.83 s)
 

@@ -33,6 +33,10 @@ pub struct ChunkProfile {
     /// Minimum confirmed pause that cuts a live chunk, in samples. Ignored by
     /// the batch planner, which scores pauses instead.
     pub pause: usize,
+    /// How far before `max_chunk` an eager hard cut may move to land on a
+    /// pause or a quiet frame instead of cutting mid-word, in samples.
+    /// `0` cuts at exactly `max_chunk`. Live only.
+    pub hard_cut_lookback: usize,
     /// Cut at the first confirmed pause of `pause` once the chunk is at least
     /// `min_chunk`, or at `max_chunk` when no such pause comes, scoring every
     /// frame as it arrives, instead of planning cuts over a whole window. Live
@@ -48,19 +52,23 @@ impl ChunkProfile {
         max_chunk: 40 * RATE,
         min_chunk: 5 * RATE,
         pause: 0,
+        hard_cut_lookback: 0,
         eager: false,
     };
-    /// Live: cut at the first long pause once the chunk is at least
-    /// `min_chunk`, so each chunk decodes while the user is still speaking (or
-    /// still paused) and little is left to decode when they stop. Longer and
-    /// less sensitive than the original 4/7/1.5 s: natural pauses under a
-    /// second and a half no longer split a chunk, while release-to-text stays
-    /// close to a second per chunk.
+    /// Live: cut at the first long pause (1.5 s) once the chunk is at least
+    /// `min_chunk` (2.5 s), otherwise cut near `max_chunk` (25 s), snapping up
+    /// to `hard_cut_lookback` (3 s) back to a short pause or quiet frame. Long
+    /// chunks keep native long-form models (e.g. Cohere) close to whole-clip
+    /// accuracy, while pause/quiet cuts and the trailing-silence check avoid
+    /// mid-word cuts and tiny silence-only tails ("Thank you."). Over 92 user
+    /// recordings: 0.39% WER against whole-clip decode (vs 2.67% at 6/10/2.5),
+    /// 0 "Thank you." tails, ~0.66 s mean release-to-text.
     pub const LIVE: Self = Self {
-        target: 6 * RATE,
-        max_chunk: 10 * RATE,
+        target: 12 * RATE,
+        max_chunk: 25 * RATE,
         min_chunk: RATE * 5 / 2,
         pause: EAGER_PAUSE_SAMPLES,
+        hard_cut_lookback: EAGER_HARD_CUT_LOOKBACK_SAMPLES,
         eager: true,
     };
 
@@ -72,6 +80,7 @@ impl ChunkProfile {
             max_chunk: to_samples(max_chunk),
             min_chunk: to_samples(min_chunk),
             pause: EAGER_PAUSE_SAMPLES,
+            hard_cut_lookback: EAGER_HARD_CUT_LOOKBACK_SAMPLES,
             eager: true,
         }
     }
@@ -79,6 +88,13 @@ impl ChunkProfile {
     /// The same profile with a different minimum pause before a live cut.
     pub fn with_pause(mut self, pause_secs: f64) -> Self {
         self.pause = (pause_secs.max(0.05) * RATE as f64).round() as usize;
+        self
+    }
+
+    /// The same profile with a different hard-cut lookback window (0 disables
+    /// lookback and hard-cuts at exactly `max_chunk`).
+    pub fn with_hard_cut_lookback(mut self, secs: f64) -> Self {
+        self.hard_cut_lookback = (secs.max(0.0) * RATE as f64).round() as usize;
         self
     }
 }
@@ -93,6 +109,11 @@ const SPEECH_PAD_SAMPLES: usize = 30 * RATE / 1000;
 /// reaches the profile's `max_chunk`. A full second and a half of silence,
 /// so a brief breath or thinking pause mid-sentence does not split the chunk.
 const EAGER_PAUSE_SAMPLES: usize = 1500 * RATE / 1000;
+/// Window before `max_chunk` in which an eager hard cut looks for a pause (or
+/// the quietest frame) rather than cutting mid-word.
+const EAGER_HARD_CUT_LOOKBACK_SAMPLES: usize = 3 * RATE;
+/// Minimum pause length a hard-cut lookback snaps to.
+const HARD_CUT_MIN_GAP_SAMPLES: usize = 120 * RATE / 1000;
 
 /// Chunking thresholds in user-facing units, for the debug overlay.
 #[derive(Clone, Copy, Debug)]
@@ -273,8 +294,9 @@ pub type MakeScorer = Box<dyn Fn() -> Result<Box<dyn SpeechScorer>> + Send>;
 /// its cut is certain, so it can be decoded while the user is still
 /// speaking. With the same [`ChunkProfile`], a clip pushed all at once is cut
 /// exactly as it is live: the same scores and the same plan. Live decoding
-/// uses [`ChunkProfile::LIVE`] (pause cuts at one second of silence once the
-/// chunk is long enough); batch decoding uses [`ChunkProfile::BATCH`].
+/// uses [`AppSettings::live_chunk_profile`](crate::settings::AppSettings::live_chunk_profile)
+/// (defaults matching [`ChunkProfile::LIVE`]); batch decoding uses
+/// [`ChunkProfile::BATCH`].
 ///
 /// If the audio can't be scored (the VAD fails to load or to run), nothing
 /// more is cut and the rest is one chunk: chunking only places cuts, so the
@@ -433,9 +455,10 @@ impl Chunker {
     /// Live cuts: score every frame as it arrives, so the VAD view and the
     /// pause tracking are real-time, and cut at the first confirmed pause of
     /// the profile's `pause` once the pending chunk is at least `min_chunk`,
-    /// or at `max_chunk` when no long pause comes. A pause is cut as soon as
-    /// the VAD confirms it, so the chunk decodes while the user is still quiet
-    /// instead of waiting for speech to resume.
+    /// or near `max_chunk` when no long pause comes (snapping back within
+    /// `hard_cut_lookback` to a short pause or quiet frame). A pause cut fires
+    /// as soon as the VAD confirms it, so the chunk decodes while the user is
+    /// still quiet instead of waiting for speech to resume.
     fn push_eager(&mut self) -> Vec<Vec<f32>> {
         let mut chunks = Vec::new();
         loop {
@@ -459,8 +482,9 @@ impl Chunker {
             // `speech_segments` drops) must not count as a pause after speech:
             // cutting then emits a silence chunk whose speech-gated width is
             // ~0, and blocks the worker decoding silence first.
-            let speech_end = speech_segments(&self.probs, self.frame_samples, scored)
-                .into_iter()
+            let segments = speech_segments(&self.probs, self.frame_samples, scored);
+            let speech_end = segments
+                .iter()
                 .rev()
                 .find(|segment| segment.end > self.start)
                 .map(|segment| segment.end);
@@ -471,7 +495,7 @@ impl Chunker {
             });
             let cut = match pause_cut {
                 Some(cut) => cut,
-                None if pending >= max => self.start + max,
+                None if pending >= max => self.hard_cut_point(&segments, scored),
                 None => return chunks,
             };
             chunks.push(self.take_until(cut));
@@ -571,15 +595,71 @@ impl Chunker {
         Ok(scored + whole)
     }
 
-    /// Whether the scored audio after `from` contains a confirmed speech
-    /// segment (the same minimum length `speech_segments` requires).
+    /// Hard cut when no `pause` cut fired: within the `hard_cut_lookback`
+    /// window ending at `start + max_chunk`, cut at the latest pause midpoint
+    /// long enough to be a real gap (avoids splitting a word and leaves a
+    /// healthier final tail), or at the quietest VAD frame when speech runs
+    /// without pauses. Ties on energy go to the point closest to `max_chunk`.
+    fn hard_cut_point(&self, segments: &[Range<usize>], scored: usize) -> usize {
+        let hi = self.start + self.profile.max_chunk;
+        let lo = hi
+            .saturating_sub(self.profile.hard_cut_lookback)
+            .max(self.start + self.profile.min_chunk);
+        if lo >= hi || self.frame_samples == 0 {
+            return hi;
+        }
+        if let Some(cut) = cut_candidates(segments, scored)
+            .into_iter()
+            .filter(|c| {
+                c.cut >= lo
+                    && c.cut <= hi
+                    && c.gap_seconds * RATE as f64 >= HARD_CUT_MIN_GAP_SAMPLES as f64
+            })
+            .map(|c| c.cut)
+            .max()
+        {
+            return cut;
+        }
+        // No pause in the window: pick the frame with the lowest short-window
+        // peak energy (3-frame average, so a single transient doesn't win).
+        let frame = self.frame_samples;
+        let i0 = lo.div_ceil(frame);
+        let i1 = (hi / frame).min(self.frame_peaks.len());
+        if i0 >= i1 {
+            return hi;
+        }
+        let avg_at = |i: usize| {
+            let a = i.saturating_sub(1);
+            let b = (i + 2).min(self.frame_peaks.len());
+            self.frame_peaks[a..b].iter().sum::<f32>() / (b - a) as f32
+        };
+        let mut best = i1 - 1;
+        for i in (i0..i1).rev() {
+            if avg_at(i) < avg_at(best) {
+                best = i;
+            }
+        }
+        (best * frame + frame / 2).clamp(lo, hi)
+    }
+
+    /// Whether the scored audio after `from` contains a real stretch of speech
+    /// (at least `MIN_SPEECH_SAMPLES` of overlap with a speech segment). A bare
+    /// `segment.end > from` also matched a segment ending 1 ms after `from`
+    /// once its 30 ms speech pad is added, letting a 0.2 s silence-only tail
+    /// through to hallucinate ("Thank you." on Cohere).
     fn has_speech_after(&self, from: usize) -> bool {
         if self.probs.is_empty() {
             return false;
         }
         speech_segments(&self.probs, self.frame_samples, self.len)
             .iter()
-            .any(|segment| segment.end > from)
+            .any(|segment| {
+                segment
+                    .end
+                    .min(self.len)
+                    .saturating_sub(segment.start.max(from))
+                    >= MIN_SPEECH_SAMPLES
+            })
     }
 
     /// Scoring failed: nothing more is cut, so the rest is one chunk.
@@ -866,7 +946,7 @@ mod tests {
                 }) as Box<dyn SpeechScorer>)
             }
         };
-        let mut chunker = Chunker::with_profile(Box::new(make), ChunkProfile::LIVE);
+        let mut chunker = Chunker::with_profile(Box::new(make), ten_sec_profile(0.0));
         let mut live = Vec::new();
         let mut first_cut_at = None;
         for piece in pcm.chunks(FRAME) {
@@ -894,6 +974,53 @@ mod tests {
             "{secs:?}"
         );
         assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn live_hard_cut_snaps_back_to_a_short_pause_within_lookback() {
+        // A 0.4 s pause at 7.8–8.2 s is below the 1.5 s eager pause threshold,
+        // so no pause cut fires at 8.2 s. At max (10 s), lookback (3 s) reaches
+        // back to 7 s and cuts at the pause midpoint (8.0 s) instead of 10 s.
+        // The remaining 6 s stays under max and is emitted at finish.
+        let pcm = clip(&probs_with_pauses(14.0, &[(7.8, 8.2)]));
+        let mut chunker = chunker_with(ten_sec_profile(3.0));
+        let mut live = Vec::new();
+        for piece in pcm.chunks(FRAME) {
+            live.extend(chunker.push(piece));
+        }
+        assert_eq!(live.len(), 1);
+        let first = live[0].len() as f64 / RATE as f64;
+        assert!(
+            (7.9..=8.1).contains(&first),
+            "first chunk cut at pause midpoint {first}s, expected ~8.0s"
+        );
+        live.extend(chunker.finish());
+        assert_eq!(live.concat(), pcm, "every sample once, in order");
+    }
+
+    #[test]
+    fn finish_drops_tail_with_only_sliver_speech_overlap() {
+        // Speech runs from 0 to 10.05 s and then silence: after a 10.0 s hard
+        // cut the tail has only ~0.08 s of (padded) speech overlap, below
+        // MIN_SPEECH_SAMPLES, so it must not be decoded as a tiny last chunk.
+        let pcm = clip(&probs_with_pauses(11.0, &[(10.05, 11.0)]));
+        let mut chunker = Chunker::with_profile(
+            Box::new(|| {
+                Ok(Box::new(ScriptedScorer {
+                    scored: Arc::new(AtomicUsize::new(0)),
+                    calls: 0,
+                    fail_on: None,
+                }) as Box<dyn SpeechScorer>)
+            }),
+            ten_sec_profile(0.0),
+        );
+        let mut live = Vec::new();
+        for piece in pcm.chunks(FRAME) {
+            live.extend(chunker.push(piece));
+        }
+        assert_eq!(live.len(), 1, "one hard cut at 10 s");
+        live.extend(chunker.finish());
+        assert_eq!(live.len(), 1, "sliver-overlap silence tail is dropped");
     }
 
     #[test]
@@ -1000,6 +1127,10 @@ mod tests {
     }
 
     fn live_chunker() -> Chunker {
+        chunker_with(ChunkProfile::LIVE)
+    }
+
+    fn chunker_with(profile: ChunkProfile) -> Chunker {
         Chunker::with_profile(
             Box::new(|| {
                 Ok(Box::new(ScriptedScorer {
@@ -1008,8 +1139,14 @@ mod tests {
                     fail_on: None,
                 }) as Box<dyn SpeechScorer>)
             }),
-            ChunkProfile::LIVE,
+            profile,
         )
+    }
+
+    fn ten_sec_profile(lookback_secs: f64) -> ChunkProfile {
+        ChunkProfile::from_secs(6.0, 10.0, 2.5)
+            .with_pause(1.5)
+            .with_hard_cut_lookback(lookback_secs)
     }
 
     #[test]

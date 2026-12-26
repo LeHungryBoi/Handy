@@ -621,7 +621,7 @@
         },
         "max": {
           "title": "Maximum Chunk Length",
-          "description": "A live chunk is force-split at this length when no long enough pause has cut it first."
+          "description": "A live chunk is cut near this length when no long enough pause cuts it first (snapping up to 3s earlier to a short pause or quiet point instead of cutting mid-word). It never cuts past this length."
         }
       },
       "languageDetection": {
