@@ -33,7 +33,7 @@ export const ShowOverlay: React.FC<ShowOverlayProps> = React.memo(
         label: t("settings.advanced.overlay.style.options.debug"),
       },
       {
-        value: "debug_minimal",
+        value: "debugminimal",
         label: t("settings.advanced.overlay.style.options.debug_minimal"),
       },
     ];
@@ -50,7 +50,7 @@ export const ShowOverlay: React.FC<ShowOverlayProps> = React.memo(
     ];
 
     const selectedStyle = (getSetting("overlay_style") ||
-      "live") as OverlayStyle;
+      "debugminimal") as OverlayStyle;
     // Only "top" and "bottom" are selectable; anything else (empty, or a legacy
     // "none" from before the position was retired) falls back to "bottom".
     const selectedPosition: OverlayPosition =

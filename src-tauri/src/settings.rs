@@ -151,10 +151,10 @@ pub enum OverlayStyle {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelUnloadTimeout {
+    #[default]
     Never,
     Immediately,
     Min2,
-    #[default]
     Min5,
     Min10,
     Min15,
@@ -640,12 +640,9 @@ fn default_overlay_position() -> OverlayPosition {
 }
 
 fn default_overlay_style() -> OverlayStyle {
-    // Linux hides the overlay by default; other platforms show the live overlay.
+    // Fork default: the compact Debug · Minimal overlay on every platform.
     // Position is independent and only selects top vs. bottom placement.
-    #[cfg(target_os = "linux")]
-    return OverlayStyle::None;
-    #[cfg(not(target_os = "linux"))]
-    return OverlayStyle::Live;
+    OverlayStyle::DebugMinimal
 }
 
 fn default_vad_enabled() -> bool {
@@ -1046,14 +1043,7 @@ pub fn get_default_settings() -> AppSettings {
         },
     );
 
-    #[cfg(target_os = "windows")]
-    let default_pasteboard_shortcut = "ctrl+shift+f9";
-    #[cfg(target_os = "macos")]
-    let default_pasteboard_shortcut = "option+shift+f9";
-    #[cfg(target_os = "linux")]
-    let default_pasteboard_shortcut = "ctrl+alt+shift+f9";
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    let default_pasteboard_shortcut = "alt+shift+f9";
+    let default_pasteboard_shortcut = "shift+v";
 
     bindings.insert(
         "pasteboard".to_string(),
@@ -1247,12 +1237,23 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
             updated = true;
         }
 
-        // Merge in any bindings added since this store was written.
+        // Merge in any bindings added since this store was written, and keep
+        // `default_binding` metadata in sync with factory defaults (only
+        // `current_binding` is the user's choice) so Reset targets the current
+        // default shortcut.
         for (key, value) in get_default_settings().bindings {
-            if let std::collections::hash_map::Entry::Vacant(entry) = settings.bindings.entry(key) {
-                debug!("Adding missing binding: {}", entry.key());
-                entry.insert(value);
-                updated = true;
+            match settings.bindings.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    debug!("Adding missing binding: {}", entry.key());
+                    entry.insert(value);
+                    updated = true;
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if entry.get().default_binding != value.default_binding {
+                        entry.get_mut().default_binding = value.default_binding;
+                        updated = true;
+                    }
+                }
             }
         }
 
@@ -1960,11 +1961,19 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn default_overlay_style_is_live_when_overlay_defaults_on() {
+    fn fork_defaults_align_overlay_clipboard_pasteboard_and_unload() {
         let settings = get_default_settings();
-        assert_eq!(settings.overlay_style, OverlayStyle::Live);
+        assert_eq!(settings.overlay_style, OverlayStyle::DebugMinimal);
+        assert_eq!(settings.model_unload_timeout, ModelUnloadTimeout::Never);
+        assert_eq!(settings.clipboard_handling, ClipboardHandling::DontModify);
+        let pasteboard = settings
+            .bindings
+            .get("pasteboard")
+            .expect("pasteboard binding");
+        assert_eq!(pasteboard.default_binding, "shift+v");
+        assert_eq!(pasteboard.current_binding, "shift+v");
+        assert!("shift+v".parse::<handy_keys::Hotkey>().is_ok());
     }
 
     #[test]
