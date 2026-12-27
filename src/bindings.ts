@@ -1576,7 +1576,7 @@ export type OverlayPosition = "top" | "bottom"
  */
 export type OverlayStyle = "none" | "minimal" | "live" | "debug" | "debugminimal"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
-export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
+export type PasteMethod = "stealth" | "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
 export type PasteboardEntry = { id: number; text: string; timestamp: number }
 export type PermissionAccess = "allowed" | "denied" | "unknown"
 /**

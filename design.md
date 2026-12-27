@@ -37,9 +37,9 @@ to type it into your previous app.`). A second prose sentence near the top is no
 
 - Header chrome carries a short label plus a single close control (and doubles as a
   drag handle). No subtitle sentence.
-- Behavior contracts (session-only lifetime, 50-item cap, direct typing without
-  touching the system clipboard) live as doc comments in `pasteboard.rs` and in
-  design notes here.
+- Behavior contracts (session-only lifetime, 50-item cap, delivery through the
+  shared `paste_method` setting rather than forced direct typing) live as doc
+  comments in `pasteboard.rs` and in design notes here.
 - Explanatory text in the window is reserved for states that need it (e.g. the empty
   state), and disappears as soon as the user has content.
 

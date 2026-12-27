@@ -535,6 +535,7 @@
         "title": "Metode Tempel",
         "description": "Pilih cara teks dimasukkan. Langsung: mensimulasikan pengetikan melalui masukan sistem. Tidak Ada: melewati proses tempel dan hanya memperbarui riwayat/papan klip.",
         "options": {
+          "stealth": "Stealth (Invisible {{modifier}}+V)",
           "clipboard": "Papan klip ({{modifier}}+V)",
           "clipboardCtrlShiftV": "Papan klip (Ctrl+Shift+V)",
           "clipboardShiftInsert": "Papan klip (Shift+Insert)",

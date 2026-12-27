@@ -535,8 +535,9 @@
       },
       "pasteMethod": {
         "title": "Paste Method",
-        "description": "Choose how text is inserted. Direct: simulates typing via system input. None: skips paste, only updates history/clipboard.",
+        "description": "Choose how text is inserted for both dictation and Handy Pasteboard. Stealth: instant paste that stays out of clipboard history/cloud and restores your clipboard after the target reads it. Direct: simulates typing via system input. None: skips paste, only updates history/clipboard.",
         "options": {
+          "stealth": "Stealth (Invisible {{modifier}}+V)",
           "clipboard": "Clipboard ({{modifier}}+V)",
           "clipboardCtrlShiftV": "Clipboard (Ctrl+Shift+V)",
           "clipboardShiftInsert": "Clipboard (Shift+Insert)",
@@ -1025,7 +1026,7 @@
     "title": "Handy Pasteboard",
     "emptyTitle": "No transcripts yet",
     "emptyBody": "Finish a dictation and it shows up here for this session. Handy keeps no audio for it.",
-    "footer": "Click a transcript, or press Enter, to type it into your previous app.",
+    "footer": "Click a transcript, or press Enter, to paste it into your previous app.",
     "esc": "Esc to close"
   }
 }

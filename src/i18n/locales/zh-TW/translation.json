@@ -533,8 +533,9 @@
       },
       "pasteMethod": {
         "title": "貼上方式",
-        "description": "選擇文字插入方式。直接：透過系統輸入模擬打字。無：跳過貼上，僅更新歷史紀錄/剪貼簿",
+        "description": "選擇聽寫和 Handy 剪貼簿共用的文字插入方式。隱身貼上：瞬間貼上且不進入剪貼簿歷史/雲端同步，目標程式讀取後還原原剪貼簿。直接：模擬打字。無：跳過貼上。",
         "options": {
+          "stealth": "隱身貼上（Invisible {{modifier}}+V）",
           "clipboard": "剪貼簿 ({{modifier}}+V)",
           "clipboardCtrlShiftV": "剪貼簿 (Ctrl+Shift+V)",
           "clipboardShiftInsert": "剪貼簿 (Shift+Insert)",
@@ -1023,7 +1024,7 @@
     "title": "Handy 剪貼簿",
     "emptyTitle": "尚無轉錄內容",
     "emptyBody": "完成一次口述後，內容會保留在這裡直到本次工作階段結束。Handy 不會保留音訊。",
-    "footer": "點擊轉錄內容或按 Enter，將其輸入到先前的應用程式。",
+    "footer": "點擊轉錄內容或按 Enter，將其貼上到先前的應用程式。",
     "esc": "Esc 關閉"
   }
 }

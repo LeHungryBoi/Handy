@@ -83,7 +83,7 @@ const Pasteboard: React.FC = () => {
     <div className="pb-frame">
       <div className="pb-root">
         <header className="pb-header" data-tauri-drag-region>
-          {/* Session lifetime and pick-to-type belong in code comments/design
+          {/* Session lifetime and output routing belong in code comments/design
            * notes, not header chrome (see design.md counter example). */}
           <div className="pb-title" data-tauri-drag-region>
             <span className="pb-title-dot" data-tauri-drag-region />

@@ -165,6 +165,7 @@ pub enum ModelUnloadTimeout {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum PasteMethod {
+    Stealth,
     CtrlV,
     Direct,
     None,
@@ -252,14 +253,14 @@ impl Default for KeyboardImplementation {
 
 impl Default for PasteMethod {
     fn default() -> Self {
-        // Default to CtrlV for macOS and Windows. On Linux, Shift+Insert pastes in
-        // terminals and GUI apps alike (Handy also puts the text on the primary
-        // selection, which terminals read), and unlike Direct typing it doesn't
-        // depend on the keyboard layout.
+        // Stealth is the fork default on Windows/macOS: instant paste via
+        // receipt-sequenced delayed rendering + history/cloud/monitor exclusion
+        // markers (paste_tx), used by both dictation and the Handy pasteboard.
+        // On Linux paste_tx has no backend, so keep Shift+Insert there.
         #[cfg(target_os = "linux")]
         return PasteMethod::ShiftInsert;
         #[cfg(not(target_os = "linux"))]
-        return PasteMethod::CtrlV;
+        return PasteMethod::Stealth;
     }
 }
 
@@ -1435,7 +1436,10 @@ fn apply_settings_migrations(
         if settings.paste_delay_after_ms == 60
             && !matches!(
                 settings.paste_method,
-                PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert
+                PasteMethod::Stealth
+                    | PasteMethod::CtrlV
+                    | PasteMethod::CtrlShiftV
+                    | PasteMethod::ShiftInsert
             )
         {
             settings.paste_delay_after_ms = default_paste_delay_after_ms();
@@ -1967,6 +1971,10 @@ mod tests {
         assert_eq!(settings.overlay_style, OverlayStyle::DebugMinimal);
         assert_eq!(settings.model_unload_timeout, ModelUnloadTimeout::Never);
         assert_eq!(settings.clipboard_handling, ClipboardHandling::DontModify);
+        #[cfg(target_os = "linux")]
+        assert_eq!(settings.paste_method, PasteMethod::ShiftInsert);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(settings.paste_method, PasteMethod::Stealth);
         let pasteboard = settings
             .bindings
             .get("pasteboard")

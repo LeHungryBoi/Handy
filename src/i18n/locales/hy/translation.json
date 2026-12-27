@@ -535,6 +535,7 @@
         "title": "Տեղադրման եղանակ",
         "description": "Ընտրեք տեքստի տեղադրման եղանակը։ «Ուղղակի»՝ նմանակում է մուտքագրումը համակարգային մուտքի միջոցով։ «Չկա»՝ բաց է թողնում տեղադրումը, թարմացնում է միայն պատմությունը/սեղմատախտակը։",
         "options": {
+          "stealth": "Stealth (Invisible {{modifier}}+V)",
           "clipboard": "Սեղմատախտակ ({{modifier}}+V)",
           "clipboardCtrlShiftV": "Սեղմատախտակ (Ctrl+Shift+V)",
           "clipboardShiftInsert": "Սեղմատախտակ (Shift+Insert)",

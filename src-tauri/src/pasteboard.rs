@@ -3,9 +3,10 @@
 //!
 //! Entries live in memory only (no audio, nothing written to disk) and are
 //! gone when Handy quits. The pasteboard shortcut opens a picker window;
-//! choosing an entry types that text directly into the app the user was in
-//! before the picker opened, so recalling a transcript never overwrites the
-//! system clipboard. On Windows the picker opens next to the text caret (like
+//! choosing an entry delivers that text to the app the user was in before the
+//! picker opened through the exact same output path (`clipboard::paste`) as a
+//! live dictation, honoring the single configured `paste_method`. On Windows
+//! the picker opens next to the text caret (like
 //! Win+V), falling back to the mouse cursor or the foreground window, and hides
 //! itself when another window takes foreground focus.
 
@@ -587,11 +588,12 @@ pub fn show_pasteboard(app: &AppHandle) {
     }
 }
 
-/// Pick a transcript to type into the previously focused app.
+/// Deliver a chosen transcript to the previously focused app.
 ///
-/// The picker closes first, focus returns to the app the user was in, and the
-/// text is then delivered with direct typing so the system clipboard is never
-/// read or written.
+/// The picker closes first and focus returns to the app the user was in. The
+/// text then goes through `clipboard::paste`, the exact same output entry point
+/// as a live dictation, so it obeys the configured `paste_method` (Stealth by
+/// default, not forced direct typing).
 pub fn paste_from_pasteboard(app: &AppHandle, id: u64) {
     let Some(text) = app
         .try_state::<Pasteboard>()
@@ -605,32 +607,34 @@ pub fn paste_from_pasteboard(app: &AppHandle, id: u64) {
 
     let app = app.clone();
     let spawn = std::thread::Builder::new()
-        .name("pasteboard-type".into())
+        .name("pasteboard-paste".into())
         .spawn(move || {
             std::thread::sleep(FOCUS_RETURN_DELAY);
             previous_foreground::restore();
             std::thread::sleep(FOREGROUND_SETTLE_DELAY);
 
-            if crate::utils::foreground_window_is_elevated() {
-                notices::raise(
-                    &app,
-                    Notice::new(NoticeCode::PasteBlockedElevated, NoticeSource::Dictation),
-                );
-                return;
-            }
-
-            if let Err(e) = clipboard::type_text_direct(&text, &app) {
-                error!("Failed to type pasteboard transcript: {e}");
-                notices::raise(
-                    &app,
-                    Notice::new(NoticeCode::PasteFailed, NoticeSource::Dictation).with_detail(e),
-                );
-            } else {
-                debug!("Typed pasteboard transcript from the picker");
+            match clipboard::paste(text, app.clone()) {
+                Ok(clipboard::PasteOutcome::Pasted) => {
+                    debug!("Delivered pasteboard transcript via configured paste method");
+                }
+                Ok(clipboard::PasteOutcome::Blocked) => {
+                    notices::raise(
+                        &app,
+                        Notice::new(NoticeCode::PasteBlockedElevated, NoticeSource::Dictation),
+                    );
+                }
+                Err(e) => {
+                    error!("Failed to paste pasteboard transcript: {e}");
+                    notices::raise(
+                        &app,
+                        Notice::new(NoticeCode::PasteFailed, NoticeSource::Dictation)
+                            .with_detail(e),
+                    );
+                }
             }
         });
     if let Err(e) = spawn {
-        error!("Failed to start the pasteboard typing thread: {e}");
+        error!("Failed to start the pasteboard paste thread: {e}");
     }
 }
 
@@ -641,7 +645,7 @@ pub fn pasteboard_list(pasteboard: State<'_, Pasteboard>) -> Vec<PasteboardEntry
     pasteboard.entries()
 }
 
-/// Type the chosen transcript into the app that was focused before the picker.
+/// Deliver the chosen transcript into the app that was focused before the picker.
 #[tauri::command]
 #[specta::specta]
 pub fn pasteboard_paste(app: AppHandle, id: u64) -> Result<(), String> {

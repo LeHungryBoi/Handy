@@ -535,6 +535,7 @@
         "title": "Beillesztés módja",
         "description": "Válaszd ki, hogyan kerüljön be a szöveg. Közvetlen: a gépelést szimulálja a rendszer bemenetén át. Nincs: kihagyja a beillesztést, csak az előzményeket és a vágólapot frissíti.",
         "options": {
+          "stealth": "Stealth (Invisible {{modifier}}+V)",
           "clipboard": "Vágólap ({{modifier}}+V)",
           "clipboardCtrlShiftV": "Vágólap (Ctrl+Shift+V)",
           "clipboardShiftInsert": "Vágólap (Shift+Insert)",

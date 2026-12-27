@@ -16,7 +16,7 @@
 
 use std::sync::{mpsc::Sender, Arc, Mutex, Once};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use log::{error, info, warn};
 use tauri::Manager;
@@ -243,13 +243,35 @@ fn flush_pending() {
 /// restore the snapshot, or — for ClipboardHandling::CopyToClipboard — replace
 /// the concealed promise with plain transcript text, so clipboard history and
 /// managers record it and it survives this transaction's window going away.
+/// Another process can hold the clipboard open briefly after our publish
+/// notification wakes it. Retry for up to ~200ms so snapshot/publish/restore
+/// don't spuriously fail on that transient contention.
+fn open_clipboard_with_retry(hwnd: Option<HWND>) -> Result<(), String> {
+    const ATTEMPTS: u32 = 10;
+    let mut last_error = String::new();
+    for attempt in 0..ATTEMPTS {
+        match unsafe { OpenClipboard(hwnd) } {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_error = e.to_string();
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "OpenClipboard failed after {ATTEMPTS} tries: {last_error}"
+    ))
+}
+
 unsafe fn settle_clipboard(shared: &WinTxShared) {
     if !shared.preserve_transcript {
         restore_snapshot(shared);
         return;
     }
-    if OpenClipboard(None).is_err() {
-        warn!("[reliable-paste] could not open clipboard to leave transcript");
+    if let Err(e) = open_clipboard_with_retry(None) {
+        warn!("[reliable-paste] could not open clipboard to leave transcript: {e}");
         return;
     }
     let _ = EmptyClipboard();
@@ -260,8 +282,8 @@ unsafe fn settle_clipboard(shared: &WinTxShared) {
 
 /// Restores the snapshotted clipboard contents. Safe to call from any thread.
 unsafe fn restore_snapshot(shared: &WinTxShared) {
-    if OpenClipboard(None).is_err() {
-        warn!("[reliable-paste] could not open clipboard to restore");
+    if let Err(e) = open_clipboard_with_retry(None) {
+        warn!("[reliable-paste] could not open clipboard to restore: {e}");
         return;
     }
     let _ = EmptyClipboard();
@@ -296,7 +318,7 @@ unsafe fn restore_snapshot(shared: &WinTxShared) {
 }
 
 unsafe fn snapshot_clipboard(hwnd: HWND, shared: &WinTxShared) -> Result<(), String> {
-    OpenClipboard(Some(hwnd)).map_err(|e| format!("OpenClipboard failed: {e}"))?;
+    open_clipboard_with_retry(Some(hwnd))?;
     let mut formats = Vec::new();
     let mut format = 0u32;
     loop {
@@ -355,7 +377,7 @@ unsafe fn snapshot_clipboard(hwnd: HWND, shared: &WinTxShared) -> Result<(), Str
 /// history / cloud / monitoring opt-out markers (the same formats Chrome uses
 /// for Incognito copies). Returns the new clipboard sequence number.
 unsafe fn publish(hwnd: HWND) -> Result<u32, String> {
-    OpenClipboard(Some(hwnd)).map_err(|e| format!("OpenClipboard failed: {e}"))?;
+    open_clipboard_with_retry(Some(hwnd))?;
     let published = publish_formats();
     let closed = CloseClipboard();
     published?;

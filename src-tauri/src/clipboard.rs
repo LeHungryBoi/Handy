@@ -831,20 +831,6 @@ fn paste_direct(
     })
 }
 
-/// Types `text` into the focused app without reading or writing the system
-/// clipboard. Uses the same direct-typing path as `PasteMethod::Direct`
-/// (including the Linux typing tools) and the user's configured tool.
-pub fn type_text_direct(text: &str, app_handle: &AppHandle) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    let typing_tool = get_settings(app_handle).typing_tool;
-    paste_direct(
-        text,
-        app_handle,
-        #[cfg(target_os = "linux")]
-        typing_tool,
-    )
-}
-
 pub(crate) fn send_return_key(enigo: &mut Enigo, key_type: AutoSubmitKey) -> Result<(), String> {
     match key_type {
         AutoSubmitKey::Enter => {
@@ -904,6 +890,7 @@ pub enum PasteOutcome {
 fn sends_keys(paste_method: PasteMethod) -> bool {
     match paste_method {
         PasteMethod::Direct
+        | PasteMethod::Stealth
         | PasteMethod::CtrlV
         | PasteMethod::CtrlShiftV
         | PasteMethod::ShiftInsert => true,
@@ -957,6 +944,46 @@ fn paste_as_configured(
     match paste_method {
         PasteMethod::None => {
             info!("PasteMethod::None selected - skipping paste action");
+        }
+        PasteMethod::Stealth => {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                // Receipt-sequenced delayed rendering + exclusion markers. On
+                // success paste_tx also settles auto_submit and clipboard_handling
+                // asynchronously, so return before the legacy tail below.
+                let (tx_text, app) = (text.clone(), app_handle.clone());
+                let (auto_submit, auto_submit_key, clipboard_handling) = (
+                    settings.auto_submit,
+                    settings.auto_submit_key,
+                    settings.clipboard_handling,
+                );
+                let stealth_result = with_enigo(&app_handle, move |enigo| {
+                    crate::paste_tx::try_reliable_paste(
+                        &tx_text,
+                        &app,
+                        &PasteMethod::Stealth,
+                        enigo,
+                        auto_submit,
+                        auto_submit_key,
+                        clipboard_handling,
+                    )
+                });
+                if let Err(e) = stealth_result {
+                    // Never fall back to a plain clipboard write on failure: that
+                    // would leak the transcript into Win+V history. Direct typing
+                    // cannot pollute the clipboard, and the shared tail below
+                    // still applies auto_submit / clipboard_handling.
+                    log::warn!("Stealth paste unavailable ({e}); falling back to direct typing");
+                } else {
+                    return Ok(());
+                }
+            }
+            paste_direct(
+                &text,
+                &app_handle,
+                #[cfg(target_os = "linux")]
+                settings.typing_tool,
+            )?;
         }
         PasteMethod::Direct => {
             paste_direct(
@@ -1142,12 +1169,22 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
     }
 
     #[test]
+    fn sends_keys_matches_keystroke_paste_methods() {
+        assert!(sends_keys(PasteMethod::Stealth));
+        assert!(sends_keys(PasteMethod::CtrlV));
+        assert!(sends_keys(PasteMethod::Direct));
+        assert!(!sends_keys(PasteMethod::None));
+        assert!(!sends_keys(PasteMethod::ExternalScript));
+    }
+
+    #[test]
     fn auto_submit_skips_none_paste_method() {
         assert!(!should_send_auto_submit(true, PasteMethod::None));
     }
 
     #[test]
     fn auto_submit_runs_for_active_paste_methods() {
+        assert!(should_send_auto_submit(true, PasteMethod::Stealth));
         assert!(should_send_auto_submit(true, PasteMethod::CtrlV));
         assert!(should_send_auto_submit(true, PasteMethod::Direct));
         assert!(should_send_auto_submit(true, PasteMethod::CtrlShiftV));

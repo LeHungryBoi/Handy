@@ -535,6 +535,7 @@
         "title": "วิธีการวาง",
         "description": "เลือกวิธีแทรกข้อความ พิมพ์โดยตรง: จำลองการพิมพ์ผ่านระบบรับข้อมูล ไม่วาง: ข้ามการวาง อัปเดตเฉพาะประวัติและคลิปบอร์ด",
         "options": {
+          "stealth": "Stealth (Invisible {{modifier}}+V)",
           "clipboard": "คลิปบอร์ด ({{modifier}}+V)",
           "clipboardCtrlShiftV": "คลิปบอร์ด (Ctrl+Shift+V)",
           "clipboardShiftInsert": "คลิปบอร์ด (Shift+Insert)",

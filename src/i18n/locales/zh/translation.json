@@ -535,8 +535,9 @@
       },
       "pasteMethod": {
         "title": "粘贴方式",
-        "description": "选择文字插入方式。直接：通过系统输入模拟打字。无：跳过粘贴，仅更新历史记录/剪贴板。",
+        "description": "选择听写和 Handy 剪贴板共用的文字插入方式。隐身粘贴：瞬间粘贴且不进入剪贴板历史/云同步，目标程序读取后恢复原剪贴板。直接：模拟打字。无：跳过粘贴。",
         "options": {
+          "stealth": "隐身粘贴（Invisible {{modifier}}+V）",
           "clipboard": "剪贴板 ({{modifier}}+V)",
           "clipboardCtrlShiftV": "剪贴板 (Ctrl+Shift+V)",
           "clipboardShiftInsert": "剪贴板 (Shift+Insert)",
@@ -1025,7 +1026,7 @@
     "title": "Handy 剪贴板",
     "emptyTitle": "还没有转录文本",
     "emptyBody": "完成一次听写后，它会在这里保留到本次会话结束。Handy 不会保留音频。",
-    "footer": "点击转录文本或按 Enter，将其输入到之前的应用。",
+    "footer": "点击转录文本或按 Enter，将其粘贴到之前的应用。",
     "esc": "Esc 关闭"
   }
 }

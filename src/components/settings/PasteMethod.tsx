@@ -19,19 +19,29 @@ export const PasteMethodSetting: React.FC<PasteMethodProps> = React.memo(
     const osType = useOsType();
 
     const selectedMethod = (getSetting("paste_method") ||
-      "ctrl_v") as PasteMethod;
+      (osType === "linux" ? "shift_insert" : "stealth")) as PasteMethod;
 
     const getPasteMethodOptions = (osType: string) => {
       const mod = osType === "macos" ? "Cmd" : "Ctrl";
 
-      const options: DropdownOption[] = [
-        {
-          value: "ctrl_v",
-          label: t("settings.advanced.pasteMethod.options.clipboard", {
+      const options: DropdownOption[] = [];
+
+      // Stealth uses paste_tx receipt-sequenced delayed rendering (Windows/macOS).
+      if (osType !== "linux" || selectedMethod === "stealth") {
+        options.push({
+          value: "stealth",
+          label: t("settings.advanced.pasteMethod.options.stealth", {
             modifier: mod,
           }),
-        },
-      ];
+        });
+      }
+
+      options.push({
+        value: "ctrl_v",
+        label: t("settings.advanced.pasteMethod.options.clipboard", {
+          modifier: mod,
+        }),
+      });
 
       // Direct input is not offered on macOS, but keep an existing/manual
       // selection visible so the UI accurately represents the saved setting.
