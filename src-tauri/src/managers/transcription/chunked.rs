@@ -7,12 +7,12 @@ use log::info;
 use transcribe_cpp::Transcript;
 
 use super::debug::DebugReporter;
-use super::{RunSetup, TranscriptionManager};
+use super::{PreviewScript, RunSetup, TranscriptionManager};
 use crate::audio_toolkit::chunking::{ChunkProfile, Chunker};
 use crate::engine_supervisor::{CancelMark, EngineError, LoadedInfo};
 use crate::language_detection::Plan;
 use crate::managers::audio::create_detector;
-use crate::settings::{AppSettings, VadBackend};
+use crate::settings::{get_settings, AppSettings, ChineseScript, VadBackend};
 
 /// How a chunked decode's runs are set up: known up front (a whole clip), or
 /// once the first chunk's audio can pick the language (a live recording).
@@ -50,6 +50,7 @@ pub(super) struct ChunkedDecode<'a> {
     mark: CancelMark,
     setup: ChunkSetup,
     model_id: String,
+    chinese_script: ChineseScript,
     chunker: Chunker,
     transcripts: Vec<Transcript>,
     /// Samples in the chunks handled so far (start offset of the next chunk).
@@ -79,6 +80,7 @@ impl<'a> ChunkedDecode<'a> {
             tm,
             mark,
             setup,
+            chinese_script: get_settings(&tm.app_handle).chinese_script,
             model_id: model_id.to_string(),
             chunker: Chunker::with_profile(
                 Box::new(move || create_detector(backend, &app_handle)),
@@ -193,7 +195,11 @@ impl<'a> ChunkedDecode<'a> {
                 );
             }
             // The first chunk picks the language for every chunk.
-            let run_options = self.setup.resolve(self.tm, &chunk).run_options.clone();
+            let setup = self.setup.resolve(self.tm, &chunk);
+            let run_options = setup.run_options.clone();
+            let settings = get_settings(&self.tm.app_handle);
+            let preview_script =
+                PreviewScript::new(self.chinese_script, &setup.output_language(&settings, None));
             let audio_secs = chunk.len() as f64 / 16_000.0;
             let started = Instant::now();
             match self
@@ -202,11 +208,19 @@ impl<'a> ChunkedDecode<'a> {
             {
                 Ok(transcript) => {
                     let chars = transcript.text.chars().count();
+                    let (preview_text, _) = preview_script.convert(&transcript.text, "");
                     self.transcripts.push(transcript);
                     self.decoded_samples = end;
                     let elapsed = started.elapsed();
                     if let Some(debug) = &self.debug {
-                        debug.chunk_done(&self.chunker, index, elapsed, audio_secs, chars);
+                        debug.chunk_done(
+                            &self.chunker,
+                            index,
+                            elapsed,
+                            audio_secs,
+                            chars,
+                            &preview_text,
+                        );
                     }
                     // Real-time factor: audio seconds decoded per second of
                     // wall clock. Floored so a near-instant decode reports a

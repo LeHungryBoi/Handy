@@ -1102,6 +1102,66 @@
     opacity: 0.45;
   }
 }
+/* Live text preview: decoded chunks (or streaming text) so far. Sits inside
+   the existing window heights; the text area scrolls internally (max ~4 lines)
+   and sticks to the newest line unless the user scrolls up. */
+.dbg-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 8px 6px;
+  border-radius: 8px;
+  background: var(--s-hair);
+  box-shadow: inset 0 0 0 1px var(--s-border);
+  flex: none;
+  min-width: 0;
+}
+.dbg-preview.has-text {
+  box-shadow: inset 0 0 0 1px var(--s-accent-soft);
+}
+.dbg-preview-cap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 12px;
+  font-size: 9px;
+  line-height: 12px;
+  color: var(--s-faint);
+  min-width: 0;
+  white-space: nowrap;
+}
+.dbg-preview-title {
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--s-muted);
+}
+.dbg-preview-meta {
+  color: var(--s-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dbg-preview-scroll {
+  max-height: 72px;
+  min-height: 16px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.dbg-preview-p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.dbg-preview-committed {
+  color: var(--color-text);
+}
+.dbg-preview-tentative {
+  color: var(--s-muted);
+}
+.dbg-preview-empty {
+  font-size: 10px;
+  color: var(--s-faint);
+}
 .dbg-chunks {
   display: flex;
   flex-direction: column;

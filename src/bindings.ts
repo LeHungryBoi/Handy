@@ -1296,7 +1296,12 @@ gated_start_secs: number; gated_end_secs: number;
 /**
  * "decoding" | "done" | "failed" | "planned" (monitor-only cut preview)
  */
-state: string; elapsed_ms: number | null; realtime_factor: number | null; chars: number | null; error: string | null }
+state: string; elapsed_ms: number | null; realtime_factor: number | null; chars: number | null; error: string | null; 
+/**
+ * Decoded text of this chunk once `done` (converted to the configured
+ * Chinese script; final filler/cleanup still runs on release).
+ */
+text: string | null }
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 export type CustomSounds = { start: boolean; stop: boolean }
 /**
@@ -1401,6 +1406,11 @@ cut_threshold_secs: number;
  * Chunks cut so far, in order.
  */
 chunks: ChunkDebugInfo[]; 
+/**
+ * Joined text of all `done` chunks so far, in chunk order with the same
+ * spacing rules as the final transcript. Empty unless live-chunked.
+ */
+preview_text: string; 
 /**
  * Whether chunks decode in parallel. Always false: the single stream
  * worker decodes one chunk at a time and queues the audio that arrives

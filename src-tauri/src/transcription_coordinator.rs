@@ -5,7 +5,7 @@ use log::{debug, error, warn};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -201,7 +201,15 @@ enum Effect {
     Stop {
         binding_id: String,
         hotkey_string: String,
+        /// The stop came from a key press (toggle, or a locked
+        /// hold-or-toggle session). The session's output is held until that
+        /// hotkey is released, so the paste chord is never injected while
+        /// the hotkey modifiers are still physically down.
+        hold_output: bool,
     },
+    /// The hotkey that stopped the recording has been released; let the
+    /// held output paste.
+    ReleaseOutput,
 }
 
 /// Commands processed sequentially by the coordinator thread.
@@ -259,6 +267,10 @@ struct CoordinatorState {
     last_press: Option<Instant>,
     pending_release: Option<PendingRelease>,
     pending_press: Option<PendingPress>,
+    /// Binding whose stop was triggered by a key press (toggle, or a locked
+    /// hold-or-toggle session). Its output stays gated until that same hotkey
+    /// is released. `None` when nothing is held.
+    output_held_for: Option<String>,
 }
 
 impl CoordinatorState {
@@ -269,6 +281,7 @@ impl CoordinatorState {
             last_press: None,
             pending_release: None,
             pending_press: None,
+            output_held_for: None,
         }
     }
 
@@ -290,6 +303,15 @@ impl CoordinatorState {
     }
 
     fn on_input(&mut self, input: InputEvent, now: Instant) -> Option<Effect> {
+        // A stop triggered by a press (toggle, or a locked hold-or-toggle
+        // session) holds its output until the hotkey is released. That
+        // release only opens the output gate: it is not a hold release and
+        // must not touch the recording lifecycle.
+        if !input.is_pressed && self.output_held_for.as_deref() == Some(input.binding_id.as_str()) {
+            self.output_held_for = None;
+            return Some(Effect::ReleaseOutput);
+        }
+
         let pending_release_binding = self
             .pending_release
             .as_ref()
@@ -401,7 +423,13 @@ impl CoordinatorState {
                     // hold mode (the setting changed mid-recording) — otherwise
                     // nothing but Escape could stop it.
                     if self.is_locked() || input.mode == ShortcutActivation::Toggle {
-                        return Some(self.begin_processing(input.binding_id, input.hotkey_string));
+                        // External triggers (CLI, signals) have no key release
+                        // to wait for, so they never hold the output.
+                        return Some(self.begin_processing(
+                            input.binding_id,
+                            input.hotkey_string,
+                            !input.external,
+                        ));
                     }
                     // The key is still held (its release will end this
                     // recording), so a repeated press means nothing.
@@ -491,7 +519,8 @@ impl CoordinatorState {
             // stopping is the safe reading (it is what push-to-talk always did).
             .unwrap_or(Duration::MAX);
         if held >= threshold {
-            return Some(self.begin_processing(binding_id, hotkey_string));
+            // A release stop already has every key up: nothing to hold.
+            return Some(self.begin_processing(binding_id, hotkey_string, false));
         }
         if let Some(hold) = &mut self.hold {
             debug!("Tap ({held:?}) for '{binding_id}': recording locked on until the next press");
@@ -505,6 +534,9 @@ impl CoordinatorState {
         // An explicit cancel abandons any remembered start too — the user
         // asked for silence, not a deferred recording.
         self.pending_press = None;
+        // A cancelled session has no output to hold back; the executor also
+        // opens the gate so a paste thread already waiting on it unblocks.
+        self.output_held_for = None;
         // Don't reset during processing — wait for the pipeline to finish.
         if !matches!(self.stage, Stage::Processing)
             && (recording_was_active || matches!(self.stage, Stage::Recording(_)))
@@ -551,19 +583,87 @@ impl CoordinatorState {
     ) -> Effect {
         self.stage = Stage::Recording(binding_id.clone());
         self.hold = Some(Hold { pressed_at, locked });
+        // A new session makes any stale output hold from a lost release moot.
+        self.output_held_for = None;
         Effect::Start {
             binding_id,
             hotkey_string,
         }
     }
 
-    fn begin_processing(&mut self, binding_id: String, hotkey_string: String) -> Effect {
+    fn begin_processing(
+        &mut self,
+        binding_id: String,
+        hotkey_string: String,
+        hold_output: bool,
+    ) -> Effect {
         self.stage = Stage::Processing;
         self.hold = None;
+        if hold_output {
+            self.output_held_for = Some(binding_id.clone());
+        }
         Effect::Stop {
             binding_id,
             hotkey_string,
+            hold_output,
         }
+    }
+}
+
+/// Gate between the shortcut that stopped a recording and the paste that
+/// delivers its text. Toggle (and locked hold-or-toggle) sessions end on
+/// key-down, so without this the paste chord (Ctrl+V) would be injected while
+/// the hotkey modifiers are still physically held: the focused app then sees
+/// Alt+V and fires its own shortcut (e.g. an IDE's built-in voice dictation),
+/// and Handy's own injected Ctrl re-arms a modifier-only hotkey. The
+/// coordinator closes the gate when a press stops recording and opens it when
+/// the same hotkey is released.
+pub struct KeyReleaseGate {
+    held: Mutex<bool>,
+    released: Condvar,
+}
+
+impl KeyReleaseGate {
+    fn new() -> Self {
+        Self {
+            held: Mutex::new(false),
+            released: Condvar::new(),
+        }
+    }
+
+    /// Close the gate: the next output waits for [`KeyReleaseGate::release`].
+    fn hold(&self) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    /// Open the gate: waiting and future outputs proceed.
+    fn release(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if *held {
+            *held = false;
+            self.released.notify_all();
+        }
+    }
+
+    /// Block until the gate is open or `timeout` elapses. Returns `true` when
+    /// the gate is open (released, or nothing was held).
+    fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        while *held {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, wait) = self
+                .released
+                .wait_timeout(held, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            held = guard;
+            if wait.timed_out() && *held {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -574,6 +674,7 @@ impl CoordinatorState {
 /// returned [`Effect`]s.
 pub struct TranscriptionCoordinator {
     tx: Sender<Command>,
+    gate: Arc<KeyReleaseGate>,
 }
 
 pub fn is_transcribe_binding(id: &str) -> bool {
@@ -583,6 +684,8 @@ pub fn is_transcribe_binding(id: &str) -> bool {
 impl TranscriptionCoordinator {
     pub fn new(app: AppHandle) -> Self {
         let (tx, rx) = mpsc::channel();
+        let gate = Arc::new(KeyReleaseGate::new());
+        let thread_gate = Arc::clone(&gate);
 
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -595,7 +698,7 @@ impl TranscriptionCoordinator {
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 let was_locked = state.is_recording_locked();
                                 if let Some(effect) = state.on_grace_expired() {
-                                    run_effect(&app, &mut state, effect);
+                                    run_effect(&app, &mut state, &thread_gate, effect);
                                 }
                                 if !was_locked && state.is_recording_locked() {
                                     emit_recording_phase(&app, RecordingPhase::Locked);
@@ -620,7 +723,7 @@ impl TranscriptionCoordinator {
                             // tap into a hold (#2089).
                             let now = input.received_at;
                             if let Some(effect) = state.on_input(input, now) {
-                                run_effect(&app, &mut state, effect);
+                                run_effect(&app, &mut state, &thread_gate, effect);
                             }
                         }
                         Command::Cancel {
@@ -630,13 +733,16 @@ impl TranscriptionCoordinator {
                             let busy =
                                 recording_was_active || matches!(state.stage, Stage::Processing);
                             state.on_cancel(recording_was_active);
+                            // Unblock a paste thread waiting for the hotkey
+                            // release; it re-checks the cancel flag and bails.
+                            thread_gate.release();
                             if busy {
                                 emit_recording_phase(&app, RecordingPhase::Cancelled);
                             }
                         }
                         Command::ProcessingFinished => {
                             if let Some(effect) = state.on_processing_finished() {
-                                run_effect(&app, &mut state, effect);
+                                run_effect(&app, &mut state, &thread_gate, effect);
                             }
                         }
                     }
@@ -651,7 +757,15 @@ impl TranscriptionCoordinator {
             }
         });
 
-        Self { tx }
+        Self { tx, gate }
+    }
+
+    /// Wait until the hotkey that stopped the recording has been released, so
+    /// the paste is never injected while its modifiers are still held. Returns
+    /// `true` when the gate is open (released, or nothing was held) and
+    /// `false` if `timeout` elapsed first. Called from the paste thread.
+    pub fn wait_for_key_release(&self, timeout: Duration) -> bool {
+        self.gate.wait(timeout)
     }
 
     /// Send a keyboard input event for a transcribe binding. `hold_threshold`
@@ -732,12 +846,20 @@ impl TranscriptionCoordinator {
     }
 }
 
-fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
+fn run_effect(
+    app: &AppHandle,
+    state: &mut CoordinatorState,
+    gate: &KeyReleaseGate,
+    effect: Effect,
+) {
     match effect {
         Effect::Start {
             binding_id,
             hotkey_string,
         } => {
+            // A new session releases any output still held from a previous
+            // stop whose release was never observed.
+            gate.release();
             let started = start(app, &binding_id, &hotkey_string);
             state.on_start_result(&binding_id, started);
             if started {
@@ -747,10 +869,17 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
         Effect::Stop {
             binding_id,
             hotkey_string,
+            hold_output,
         } => {
+            if hold_output {
+                // Close the gate before the stop spawns the pipeline, so the
+                // paste thread can never race past it.
+                gate.hold();
+            }
             stop(app, &binding_id, &hotkey_string);
             emit_recording_phase(app, RecordingPhase::Stopped);
         }
+        Effect::ReleaseOutput => gate.release(),
     }
 }
 
@@ -991,6 +1120,7 @@ mod tests {
             match effect {
                 Some(Effect::Start { .. }) => starts += 1,
                 Some(Effect::Stop { .. }) => stops += 1,
+                Some(Effect::ReleaseOutput) => {}
                 None => {}
             }
         }
@@ -1347,9 +1477,12 @@ mod tests {
             Some(Effect::Stop { .. })
         ));
         assert_eq!(state.stage, Stage::Processing);
-        // The release of that stopping press lands in the busy window and is
-        // ignored, so nothing is remembered for the drain.
-        assert!(state.on_input(input(mode, false), t0 + ms(5080)).is_none());
+        // The release of that stopping press only opens the output gate; it
+        // is not remembered as a press for the drain.
+        assert_eq!(
+            state.on_input(input(mode, false), t0 + ms(5080)),
+            Some(Effect::ReleaseOutput)
+        );
         assert!(state.on_processing_finished().is_none());
         assert_eq!(state.stage, Stage::Idle);
     }
@@ -1733,5 +1866,188 @@ mod tests {
             "held 400ms since the real key-down: must stop, not lock"
         );
         assert_eq!(state.stage, Stage::Processing);
+    }
+
+    // ---------------------------------------------------------------------
+    // Output gate: a press-triggered stop (toggle, or a locked hold-or-toggle
+    // session) ends the recording immediately but holds the paste until the
+    // hotkey is released. Otherwise the injected paste chord (Ctrl+V) combines
+    // with the still-held hotkey modifiers in the focused app (Ctrl+Alt + V
+    // reads as Alt+V) and its injected Ctrl re-arms the modifier-only hotkey.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn toggle_stop_press_holds_output_until_release() {
+        let mode = ShortcutActivation::Toggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        assert!(matches!(
+            state.on_input(input(mode, true), t0),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state.on_input(input(mode, false), t0 + ms(100)).is_none());
+
+        // Second press stops the recording now, but gates the output.
+        match state.on_input(input(mode, true), t0 + ms(2000)) {
+            Some(Effect::Stop {
+                hold_output: true, ..
+            }) => {}
+            other => panic!("expected a Stop with held output, got {other:?}"),
+        }
+        assert_eq!(state.stage, Stage::Processing);
+
+        // Releasing the hotkey opens the gate.
+        assert_eq!(
+            state.on_input(input(mode, false), t0 + ms(2100)),
+            Some(Effect::ReleaseOutput)
+        );
+        // A second release has nothing left to open.
+        assert!(state.on_input(input(mode, false), t0 + ms(2200)).is_none());
+    }
+
+    #[test]
+    fn hold_or_toggle_locked_stop_holds_output_until_release() {
+        let mode = ShortcutActivation::HoldOrToggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        // Tap to start: locks the session.
+        assert!(matches!(
+            state.on_input(input(mode, true), t0),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state.on_input(input(mode, false), t0 + ms(100)).is_none());
+        assert!(state.on_grace_expired().is_none());
+        assert!(state.is_locked());
+
+        // Press to stop: gated.
+        match state.on_input(input(mode, true), t0 + ms(3000)) {
+            Some(Effect::Stop {
+                hold_output: true, ..
+            }) => {}
+            other => panic!("expected a Stop with held output, got {other:?}"),
+        }
+        assert_eq!(
+            state.on_input(input(mode, false), t0 + ms(3100)),
+            Some(Effect::ReleaseOutput)
+        );
+    }
+
+    #[test]
+    fn hold_or_toggle_hold_release_does_not_hold_output() {
+        let mode = ShortcutActivation::HoldOrToggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        assert!(matches!(
+            state.on_input(input(mode, true), t0),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state.on_input(input(mode, false), t0 + ms(800)).is_none());
+        match state.on_grace_expired() {
+            Some(Effect::Stop {
+                hold_output: false, ..
+            }) => {}
+            other => panic!("expected an ungated Stop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn release_after_pipeline_drain_still_opens_output_gate() {
+        let mode = ShortcutActivation::Toggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        state.on_input(input(mode, true), t0);
+        state.on_input(input(mode, false), t0 + ms(100));
+        assert!(matches!(
+            state.on_input(input(mode, true), t0 + ms(2000)),
+            Some(Effect::Stop {
+                hold_output: true,
+                ..
+            })
+        ));
+
+        // The pipeline drains (empty take, or a paste thread still waiting)
+        // before the keys are released.
+        assert!(state.on_processing_finished().is_none());
+        assert_eq!(state.stage, Stage::Idle);
+
+        assert_eq!(
+            state.on_input(input(mode, false), t0 + ms(2500)),
+            Some(Effect::ReleaseOutput),
+            "a late release must still open the gate"
+        );
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn external_toggle_stop_never_holds_output() {
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        // External triggers (CLI flags, signals) send presses only; there is
+        // no key release to wait for.
+        assert!(matches!(
+            state.on_input(toggle_input(true), t0),
+            Some(Effect::Start { .. })
+        ));
+        match state.on_input(toggle_input(true), t0 + ms(200)) {
+            Some(Effect::Stop {
+                hold_output: false, ..
+            }) => {}
+            other => panic!("expected an ungated Stop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancel_clears_held_output() {
+        let mode = ShortcutActivation::Toggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        state.on_input(input(mode, true), t0);
+        state.on_input(input(mode, false), t0 + ms(100));
+        assert!(matches!(
+            state.on_input(input(mode, true), t0 + ms(2000)),
+            Some(Effect::Stop {
+                hold_output: true,
+                ..
+            })
+        ));
+
+        state.on_cancel(false);
+        assert!(
+            state.on_input(input(mode, false), t0 + ms(2100)).is_none(),
+            "cancel drops the held output, so the release has nothing to open"
+        );
+    }
+
+    #[test]
+    fn key_release_gate_blocks_until_released() {
+        let gate = KeyReleaseGate::new();
+        assert!(gate.wait(Duration::ZERO), "nothing held: open immediately");
+
+        gate.hold();
+        assert!(!gate.wait(ms(10)), "held gate must time out");
+
+        gate.release();
+        assert!(gate.wait(Duration::ZERO), "released gate is open");
+    }
+
+    #[test]
+    fn key_release_gate_wakes_waiter_on_release() {
+        let gate = Arc::new(KeyReleaseGate::new());
+        gate.hold();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = thread::spawn(move || waiter_gate.wait(Duration::from_secs(2)));
+
+        thread::sleep(ms(20));
+        gate.release();
+        assert!(
+            waiter.join().unwrap(),
+            "release must wake the waiting paste"
+        );
     }
 }
