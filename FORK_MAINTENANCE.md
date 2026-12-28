@@ -404,3 +404,111 @@ wall-clock batch runs. The metric that matters for this fork is **release-to-tex
    `sponsor-images/com2.png`, added in upstream `1726a6d5`) and for changes to
    `policy.rs` / `chunking.rs` / `live.rs` that the local debug-overlay features hook
    into.
+
+## Experiment branch `chunk-exp` — chunking aggressiveness × overlap (2026-12-28)
+
+Side branch from `debug-overlay` `cfd2c678` (commit `c5f242d0`). Harness only; no
+production path changed. Isolated worktree `D:\8G_Project\handy-chunk-exp`.
+
+**Harness additions (`bench.rs`, `cli.rs`, `lib.rs`, `transcription.rs`):**
+
+- `--bench-corpus DIR --bench-out JSONL --bench-configs JSON`: loads the model once
+  (cold load ~19 s otherwise), appends one JSON row per (file, config), resumable
+  (existing rows skipped), `--bench-min-secs N` filters, `--bench-chunk-texts` keeps
+  per-chunk transcripts. `--bench-vad-only` dumps per-file VAD speech/pause stats
+  without loading the model.
+- Overlap (`--overlap-prev/--overlap-next SECS`, or `overlap_prev/overlap_next` in
+  matrix configs): decode input of chunk i is
+  `[start_i - prev, end_i + next]` (next clamped to the next chunk, never into a
+  dropped trailing tail). Next lookahead delays that chunk's decode until the
+  lookahead audio is recorded (`ready_at = max(emitted_at, min(release, input_end))`),
+  so `max_stale` includes the lookahead wait while `finish_after_release` mostly does
+  not (last chunk has no next).
+- Stitching: Cohere Transcribe 2 returns word timestamps (`transcript.words`,
+  `TimestampKind::Auto` resolves to `WORD`; `max_timestamp_kind = WORD`). Each word is
+  assigned to the chunk whose core span `[start, end)` contains its midpoint, so
+  overlapped audio is decoded twice for context but emitted once and does not depend
+  on the two decodes agreeing. Chunks with empty text (silence) are skipped; text
+  suffix/prefix dedupe remains as fallback for models without word times (not used on
+  Cohere; never triggered on the final grid).
+- `ChunkProfile` and chunker cuts are unchanged: overlap is decode-input only.
+
+**Corpus:** 195 saved recordings (prod profile) hardlinked to a frozen snapshot,
+3534 s / 58.9 min total, 9281 reference words, 8 CJK-containing files. Reference =
+whole-clip batch decode (`tm.transcribe`, same as `-f`). WER = word-level (CJK chars
+count as tokens), punctuation/case stripped, universal + English fillers stripped.
+Model: Cohere Transcribe 2 Nano Q8_0, Vulkan (RX 580), earshot VAD, settings copy in
+an isolated `APPDATA`.
+
+**Pause statistics (earshot VAD, `speech_segments` as the chunker sees them):**
+
+- 859 speech segments: median 2.76 s, mean 3.63 s, p90 7.44 s, p95 9.92 s, max
+  60.8 s (one 82 s clip is two segments).
+- 664 pauses: median 0.40 s, mean 0.41 s, p90 0.69 s, p95 0.72 s, max 0.79 s (+ one
+  1.64 s outlier). Histogram: 0.1–0.2 s 15.5 %, 0.2–0.3 s 15.7 %, 0.3–0.4 s 15.2 %,
+  0.4–0.5 s 12.3 %, 0.5–0.7 s 31.5 %, 0.7–1.0 s 7.2 %, 1.0–1.5 s 0, ≥1.5 s 1.
+- Counts: ≥0.3 s 441 (7.5/min, 116 files), ≥0.4 s 340 (5.8/min), ≥0.5 s 258
+  (4.4/min, 98 files), ≥0.7 s 49 (0.83/min, 29 files), ≥1.0 s 1, ≥1.5 s 1.
+- 61 recordings have no pauses at all; leading silence mean 0.34 s (max 1.38 s),
+  trailing silence mean 0.07 s. A pause threshold of 1.0 s (current default) never
+  fires on this corpus; 0.5 s fires ~4.4×/min, 0.3 s ~7.5×/min.
+
+**Full-corpus aggressiveness sweep (195 files, no overlap):**
+
+| Config (target/max/min, pause, lookback, soft) | WER% | macro% | >10% | exact | chunks | decode s | release mean/p95/max (s) | stale p95/max (s) | backlog |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A 4/7/1.5 p0.3 hard | 3.26 | 2.52 | 12 | 110 | 980 | 334.9 | 0.33/0.52/1.03 | 0.62/1.03 | 0.28 |
+| A 4/7/1.5 p0.3 soft40 | 2.51 | 2.04 | 11 | 121 | 840 | 309.9 | 0.39/0.84/1.40 | 0.98/2.50 | 0.00 |
+| B 6/10/2.5 p0.5 hard | 2.86 | 2.16 | 12 | 115 | 698 | 292.5 | 0.37/0.64/1.85 | 0.78/1.88 | 0.19 |
+| B 6/10/2.5 p0.5 soft40 | 2.37 | 1.80 | 11 | 126 | 628 | 277.2 | 0.42/0.86/1.62 | 1.10/2.48 | 0.00 |
+| **C 12/25/2.5 p1.0 soft40 (current)** | **0.81** | **0.40** | **2** | **167** | **267** | **217.2** | **0.65/1.35/1.63** | **1.67/2.48** | **1.34** |
+| D 12/25/2.5 p1.5 hard | 0.80 | 0.25 | 0 | 169 | 266 | 216.5 | 0.64/1.27/1.49 | 1.49/1.79 | 0.84 |
+
+English-only WER: A 3.16, A_soft 2.40, B 2.74, B_soft 2.23, C 0.70, D 0.79 %.
+Release on multi-chunk files only: C 0.79 mean / p95 1.50 / max 1.63; D 0.78 / 1.38 /
+1.42; B 0.38 / 0.62 / 1.85; A 0.34 / 0.51 / 1.03.
+
+**Overlap grid (21 files ≥40 s, 1536 s audio; WER% on this subset):**
+
+| Profile | none | prev 0.5 | prev 1 | prev 2 | next 0.5 | next 1 | next 2 | both 0.5 | both 1 | both 2 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A 4/7/1.5 p0.3 | 3.29 | 2.71 | 3.18 | 2.44 | 3.15 | 2.69 | 2.76 | 2.69 | 3.01 | **2.04** |
+| B 6/10/2.5 p0.5 | 2.85 | 2.74 | 2.44 | 2.55 | 2.71 | 2.71 | 2.41 | 2.39 | **2.13** | 2.16 |
+| C 12/25/2.5 p1.0 soft40 | 1.11 | 1.25 | 1.55 | 1.21 | 1.25 | 1.23 | 0.97 | 1.37 | 1.58 | 1.09 |
+
+Latency on the subset: prev-only keeps `stale` identical to the base (0.59/0.61 A,
+0.73/0.74 B, 2.15/2.32 C) and adds ~2–26 % decode time; next lookahead adds `N` s of
+staleness (A_next1 1.49/1.61, B_next2 2.76/2.82, C_next2 3.57/3.61) and ~8–40 % decode
+time; release changes little (last chunk has no lookahead). For C, overlap is noise to
+slightly negative (1.11 % base; best next2 0.97 %).
+
+**Full-corpus confirmation of best overlap combos:**
+
+| Config | WER% | macro% | >10% | exact | decode s | release mean/p95/max | stale p95/max | English WER% |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A_both2 | 2.66 | 2.23 | 8 | 126 | 445.4 | 0.46/0.80/1.17 | 2.59/2.77 | 2.04 |
+| B_prev1 | 2.48 | 1.76 | 4 | 121 | 282.8 | 0.36/0.58/0.70 | 0.72/0.83 | 2.27 |
+| B_both1 | 2.25 | 1.55 | 4 | 130 | 308.8 | 0.37/0.60/0.76 | 1.53/1.80 | 2.01 |
+
+**Conclusions:**
+
+- Overlap helps aggressive chunking modestly (A/B: −0.4 to −0.7 pp corpus WER, tail
+  files >10 % WER 12 → 4–8, exact files +10–15), but does not close the gap to the
+  current 12/25/2.5 profile (0.81 %): even the best aggressive+overlap combo stays
+  ~2.0–2.5 %.
+- `prev` overlap is the efficient part (no staleness cost, small decode cost, most of
+  the gain); `next` lookahead buys little extra accuracy and adds `N` s of staleness
+  plus decode time. Text-stitch fallback is fragile; word timestamps are what make
+  overlap usable.
+- Current C/D is still the accuracy pick (0.8 %, 0 files >10 % WER for D). If
+  release-to-text latency is prioritized over ~1.2 pp WER, `B + prev1` gives release
+  0.36/0.58/0.70 s (vs 0.65/1.35/1.63) with no freshness penalty; `B_both1` trades
+  1.5–1.8 s staleness for 2.25 % WER.
+- Raw data: `D:\BuildTools\Cache\chunk-exp\results\{vad,full,overlap}.jsonl`,
+  summaries `*_summary.json` / `*_score.txt`; scripts in
+  `D:\BuildTools\Cache\chunk-exp\scripts\`; matrices in
+  `D:\BuildTools\Cache\chunk-exp\matrix_*.json`.
+- Reproduce: build worktree (`bun run tauri build --no-bundle`), copy exe + runtime
+  DLLs, run with `APPDATA=<isolated copy>`:
+  `handy-exp.exe --bench-corpus <corpus> --bench-out results/full.jsonl --bench-configs matrix_profiles.json`
+  (`--bench-vad-only` for pause stats; `--bench-min-secs 40` for the overlap subset).
