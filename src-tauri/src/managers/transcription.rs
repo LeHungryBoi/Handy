@@ -21,7 +21,7 @@ use crate::settings::{
     TranscribeAcceleratorSetting,
 };
 use anyhow::Result;
-use chunked::{ChunkSetup, ChunkedDecode};
+use chunked::{ChunkSetup, ChunkSpans, ChunkedDecode};
 use live::LiveSession;
 use log::{debug, error, info, warn};
 use policy::{batch_decode, live_decode, BatchDecode, LiveDecode, ModelTraits};
@@ -41,14 +41,15 @@ mod chunked;
 mod debug;
 mod job;
 mod live;
+pub mod overlap;
 pub mod policy;
 
 pub use bench::{
     parse_chunk_profile, print_report as print_live_bench, run_corpus as run_bench_corpus,
-    OverlapSpec,
 };
 pub use debug::DecodeDebugEvent;
 pub use job::ChunkControl;
+pub use overlap::OverlapSpec;
 
 const STREAM_PERF_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -1672,6 +1673,18 @@ fn join_chunks(transcripts: Vec<Transcript>) -> (String, Option<String>) {
             chunking::join_transcripts(&many.iter().map(|t| t.text.as_str()).collect::<Vec<_>>())
         }
     };
+    (text, language)
+}
+
+/// One chunked run's final text: overlapped chunks stitch their words by word
+/// times (each word emitted once, from the chunk whose core span holds it),
+/// plain chunks join in order as before.
+fn join_chunked(transcripts: Vec<Transcript>, spans: &ChunkSpans) -> (String, Option<String>) {
+    if !spans.overlapped {
+        return join_chunks(transcripts);
+    }
+    let language = agreed_language(&transcripts);
+    let (text, _, _) = overlap::stitch_transcripts(&transcripts, &spans.cores, &spans.inputs);
     (text, language)
 }
 

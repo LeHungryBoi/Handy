@@ -75,6 +75,12 @@ pub struct CliArgs {
     #[arg(long, value_name = "TARGET,MAX,MIN")]
     pub chunk_secs: Option<String>,
 
+    /// With --bench-live: drive the real live chunked decoder (ChunkedDecode)
+    /// over the clip instead of the simulated clock, and print its chunks and
+    /// final text.
+    #[arg(long)]
+    pub bench_live_native: bool,
+
     /// Seconds of previous-chunk audio prepended to each --bench-live chunk.
     #[arg(long, value_name = "SECS", default_value_t = 0.0)]
     pub overlap_prev: f64,

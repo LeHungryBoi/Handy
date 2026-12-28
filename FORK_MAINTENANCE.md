@@ -544,3 +544,59 @@ slightly negative (1.11 % base; best next2 0.97 %).
   DLLs, run with `APPDATA=<isolated copy>`:
   `handy-exp.exe --bench-corpus <corpus> --bench-out results/full.jsonl --bench-configs matrix_profiles.json`
   (`--bench-vad-only` for pause stats; `--bench-min-secs 40` for the overlap subset).
+
+### Live chunk overlap + chunking strategy presets (2026-12-28, branch `chunk-exp`)
+
+Implements the experiment's useful strategies in the real live path and exposes them in
+the UI. Defaults are unchanged (overlap off; the accuracy-first profile is still
+`12/25/2.5`, pause 1.0 s, soft max 40 s), so existing users see no behavior change
+until they pick a preset or move a slider.
+
+- **Settings** (`settings.rs`): `live_chunk_overlap_prev_secs` and
+  `live_chunk_overlap_next_secs` (default 0, clamped 0..=3 s;
+  `LIVE_CHUNK_OVERLAP_PREV_SECS` / `LIVE_CHUNK_OVERLAP_NEXT_SECS`), read through
+  `AppSettings::live_chunk_overlap() -> OverlapSpec`. Commands
+  `change_live_chunk_overlap_prev_setting` / `change_live_chunk_overlap_next_setting`
+  (`shortcut/mod.rs`, registered in `lib.rs`), wired in `bindings.ts` and
+  `settingsStore.ts`.
+- **Overlap module** (`managers/transcription/overlap.rs`, new): `OverlapSpec`,
+  `OverlapAssembler` (live rolling audio buffer + queued chunks: `prev` samples from
+  the previous chunk's tail, `next` samples of lookahead appended once recorded, and
+  on `finish` clamped to the end of the last chunk so a dropped trailing silence is
+  never appended), `core_text` (per-chunk preview text from word times), and
+  `stitch_transcripts` (word-timestamp assignment to each chunk's core span; text
+  suffix/prefix fallback when a non-empty chunk has no word times). Shared by the live
+  path and `bench.rs`.
+- **Live path** (`chunked.rs`, `live.rs`, `transcription.rs`): `ChunkedDecode` now
+  takes `ChunkSettings { profile, overlap }` (live passes `settings.live_chunk_overlap()`,
+  batch `decode_clip` passes zero), feeds `OverlapAssembler` per push, decodes each
+  `OverlapChunk` (input = prev + core + lookahead), reports core spans to the debug
+  overlay and previews `core_text`, and returns `ChunkSpans { cores, inputs, overlapped }`.
+  `join_chunked` stitches overlapped runs (`overlap::stitch_transcripts`) and keeps
+  `join_chunks` for plain runs. Next-chunk lookahead delays that chunk's decode until
+  the lookahead audio is recorded (simulated in bench as `ready_at`), so `max_stale`
+  grows by ~`next` seconds while `finish_after_release` does not.
+- **UI** (`ChunkTiming.tsx`): a "Chunking Strategy" `Dropdown` above the existing
+  sliders with presets derived from the settings (matching values select the preset;
+  changing any slider shows `Custom`), plus two overlap `Slider`s with hover tooltips
+  (`descriptionMode="tooltip"`). Preset values:
+  - Accuracy First (default): 12/25/2.5, pause 1.0, overlap 0/0 — 0.81 % WER,
+    release 0.65/1.35/1.63 s (mean/p95/max), stale p95 1.67 s.
+  - Balanced + Context Before: 6/10/2.5, pause 0.5, prev 1 s — 2.23 % WER, release
+    0.42/0.83/1.39 s, stale 1.08/2.44 s, decode 277 s.
+  - Fast + Context Both Sides: 6/10/2.5, pause 0.5, prev 1 s + next 1 s — 2.12 % WER,
+    release 0.44/0.89/1.39 s, stale 1.85/3.34 s, decode 311 s.
+  - Fastest: 4/7/1.5, pause 0.3, overlap 0/0 — 2.51 % WER (soft-max 40 s as live for
+    long-form models), release 0.39/0.84/1.40 s, stale 0.98/2.50 s.
+  All four measured on the 195-recording corpus, Cohere Nano Q8_0, Vulkan, earshot
+  (`results/full.jsonl`, configs `C_12-25-2.5_p1.0_soft40`, `B_soft40_prev1`,
+  `B_soft40_both1`, `A_4-7-1.5_p0.3_soft40`). Overlap on the accuracy-first profile
+  does not help (`C_next2` 0.78 %, `C_both2` 0.78 %, `D_both2` 0.82 % vs 0.80–0.81 %)
+  while adding 1.8–3 s of staleness and decode time, so its defaults stay 0.
+- **i18n**: `settings.advanced.chunkTiming.{preset,overlapPrev,overlapNext}` in `en`
+  and `zh` (translated), English fallback in the other 27 locales; prettier-formatted.
+- **Verification**: `--bench-live-native` drives the real `ChunkedDecode` path over a
+  WAV (same cuts/overlap/stitching as a live recording) so its output can be compared
+  with the simulated `--bench-live`; unit tests cover `OverlapAssembler` (prev/next
+  spans, release clamp, dropped tail, zero overlap), timestamp/text stitching,
+  `core_text`, and the new settings clamp.

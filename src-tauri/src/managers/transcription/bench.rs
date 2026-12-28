@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 use transcribe_cpp::{RunOptions, Transcript};
 
-use super::chunked::PendingSetup;
+use super::chunked::{ChunkSettings, ChunkSetup, ChunkedDecode, PendingSetup};
+use super::overlap::{stitch_transcripts, OverlapSpec, StitchSummary};
 use super::{RunSetup, TranscriptionManager};
 use crate::audio_toolkit::chunking::{self, ChunkProfile, Chunker};
 use crate::audio_toolkit::read_wav_samples;
@@ -30,38 +31,15 @@ const RATE: f64 = 16_000.0;
 /// The recorder hands the live worker 16 ms frames (256 samples at 16 kHz).
 const FEED_FRAME: usize = 256;
 
-/// Extra audio fed to the decoder around each chunk's cut: `prev_secs` from
-/// the end of the previous chunk, `next_secs` from the start of the next one.
-/// Text from the overlapped region is deduplicated when chunks are joined.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct OverlapSpec {
-    #[serde(default)]
-    pub prev_secs: f64,
-    #[serde(default)]
-    pub next_secs: f64,
-}
-
-/// How the overlapped chunk texts merged.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct StitchSummary {
-    /// `timestamps` (word times assign each word to its chunk's core span),
-    /// `text` (suffix/prefix dedupe fallback), or empty for no overlap.
-    pub mode: String,
-    /// Boundaries between adjacent chunks.
-    pub boundaries: usize,
-    /// Text mode: boundaries where at least one duplicated unit was matched.
-    /// Timestamp mode: boundaries handled by word times.
-    pub matched_boundaries: usize,
-    /// Text mode: boundaries with overlapped audio where nothing matched.
-    pub unmatched_boundaries: usize,
-    /// Text mode: units removed from later chunks' prefixes in total.
-    pub matched_units: usize,
-    /// Text mode: rough number of units the overlapped audio could hold.
-    pub expected_units: usize,
-    /// Timestamp mode: words kept in their chunk's core span.
-    pub words_kept: usize,
-    /// Timestamp mode: words outside the core span (from overlap context).
-    pub words_dropped: usize,
+/// Result of driving the real live chunked path over a clip.
+#[derive(Clone, Debug, Serialize)]
+pub struct LivePathReport {
+    pub chunks: usize,
+    /// Core span of every chunk, in samples.
+    pub cores: Vec<(usize, usize)>,
+    /// Decode input span of every chunk, in samples (with overlap context).
+    pub inputs: Vec<(usize, usize)>,
+    pub text: String,
 }
 
 /// One chunk of the benchmarked live decode.
@@ -180,6 +158,51 @@ pub struct LiveBenchReport {
 }
 
 impl TranscriptionManager {
+    /// Drives the real live chunked decoder (`ChunkedDecode`, the one a live
+    /// recording uses) over `audio`, fed in recorder frames, with `profile`
+    /// and `overlap`. Same cuts, inputs and stitching as the app; used to
+    /// check the simulated `--bench-live` against the real path.
+    pub fn bench_live_path(
+        &self,
+        audio: &[f32],
+        model_id: &str,
+        profile: ChunkProfile,
+        overlap: OverlapSpec,
+    ) -> Result<LivePathReport> {
+        let Some(info) = self.engine.loaded() else {
+            anyhow::bail!("Model is not loaded for transcription.");
+        };
+        let settings = get_settings(&self.app_handle);
+        let backend = settings.vad_backend;
+        let plan = self.language_plan(&settings, model_id, &info);
+        let mut decode = ChunkedDecode::new(
+            self,
+            self.engine.cancel_mark(),
+            ChunkSetup::Pending(Box::new(PendingSetup {
+                plan,
+                info,
+                settings,
+            })),
+            model_id,
+            backend,
+            ChunkSettings { profile, overlap },
+            None,
+        );
+        for frame in audio.chunks(FEED_FRAME) {
+            decode.push(frame.to_vec());
+        }
+        let (transcripts, _setup, spans) = decode
+            .finish()
+            .map_err(|e| anyhow::anyhow!("live path failed: {e}"))?;
+        let (text, _) = super::join_chunked(transcripts, &spans);
+        Ok(LivePathReport {
+            chunks: spans.cores.len(),
+            cores: spans.cores,
+            inputs: spans.inputs,
+            text,
+        })
+    }
+
     /// Feeds `audio` through the live chunked path (the live chunking profile
     /// unless `profile` overrides it) as fast as the decoder consumes it, and
     /// reports the timings a real-time session would have seen.
@@ -266,8 +289,8 @@ impl TranscriptionManager {
             emitted_at.push(*at);
             cum += *len;
         }
-        let prev_overlap = (overlap.prev_secs.max(0.0) * RATE).round() as usize;
-        let next_overlap = (overlap.next_secs.max(0.0) * RATE).round() as usize;
+        let prev_overlap = overlap.prev_samples();
+        let next_overlap = overlap.next_samples();
         let inputs = overlap_inputs(
             &spans,
             audio.len(),
@@ -348,7 +371,11 @@ impl TranscriptionManager {
             let (text, _) = super::join_chunks(transcripts);
             (text, vec![0usize; chunks.len()], StitchSummary::default())
         } else {
-            stitch_transcripts(&transcripts, &spans, &inputs)
+            let input_spans: Vec<(usize, usize)> = inputs
+                .iter()
+                .map(|input| (input.start, input.end))
+                .collect();
+            stitch_transcripts(&transcripts, &spans, &input_spans)
         };
         for (chunk, units) in chunks.iter_mut().zip(&deduped) {
             chunk.deduped_units = *units;
@@ -437,260 +464,6 @@ fn overlap_inputs(
         });
     }
     out
-}
-
-/// One merge unit of a transcript: a word for spaced scripts, a character for
-/// unspaced ones (CJK etc.), with trailing punctuation attached.
-#[derive(Clone, Debug, PartialEq)]
-struct Unit {
-    raw: String,
-    /// Lowercased alphanumeric content used for matching; empty for a
-    /// punctuation-only unit.
-    norm: String,
-    /// Starts with an unspaced-script character.
-    unspaced: bool,
-}
-
-/// Scripts written without spaces between words (the same set
-/// `chunking::join_transcripts` knows, plus their punctuation ranges).
-fn is_unspaced_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x0E00..=0x0E7F // Thai
-            | 0x0E80..=0x0EFF // Lao
-            | 0x1000..=0x109F // Myanmar
-            | 0x1780..=0x17FF // Khmer
-            | 0x3000..=0x303F // CJK symbols and punctuation
-            | 0x3040..=0x30FF // Hiragana, Katakana
-            | 0x3100..=0x312F // Bopomofo
-            | 0x31A0..=0x31BF // Bopomofo extended
-            | 0x3400..=0x4DBF // CJK unified ideographs extension A
-            | 0x4E00..=0x9FFF // CJK unified ideographs
-            | 0xF900..=0xFAFF // CJK compatibility ideographs
-            | 0xFF00..=0xFFEF // Halfwidth and fullwidth forms
-            | 0x20000..=0x2FA1F // CJK extensions B-F, compatibility supplement
-    )
-}
-
-fn tokenize(text: &str) -> Vec<Unit> {
-    let mut units: Vec<Unit> = Vec::new();
-    let mut buf = String::new();
-    let flush = |buf: &mut String, units: &mut Vec<Unit>| {
-        if buf.is_empty() {
-            return;
-        }
-        let raw = std::mem::take(buf);
-        let norm: String = raw
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(|c| c.to_lowercase())
-            .collect();
-        let unspaced = raw.chars().next().is_some_and(is_unspaced_char);
-        units.push(Unit {
-            raw,
-            norm,
-            unspaced,
-        });
-    };
-    for c in text.chars() {
-        if c.is_whitespace() {
-            flush(&mut buf, &mut units);
-        } else if is_unspaced_char(c) && c.is_alphanumeric() {
-            // Each unspaced-script character is its own unit; punctuation that
-            // follows stays attached to it.
-            flush(&mut buf, &mut units);
-            buf.push(c);
-        } else {
-            buf.push(c);
-        }
-    }
-    flush(&mut buf, &mut units);
-    units
-}
-
-fn word_unit(text: &str) -> Unit {
-    let raw = text.trim().to_string();
-    let norm: String = raw
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    let unspaced = raw.chars().next().is_some_and(is_unspaced_char);
-    Unit {
-        raw,
-        norm,
-        unspaced,
-    }
-}
-
-fn join_units(units: &[Unit]) -> String {
-    let mut out = String::new();
-    let mut prev_unspaced = false;
-    for (i, u) in units.iter().enumerate() {
-        if i > 0 && !prev_unspaced && !u.unspaced {
-            out.push(' ');
-        }
-        out.push_str(&u.raw);
-        prev_unspaced = u.unspaced;
-    }
-    out
-}
-
-fn join_texts(texts: &[String]) -> String {
-    let mut out = String::new();
-    let mut last: Option<char> = None;
-    for text in texts {
-        let text = text.trim();
-        let Some(first) = text.chars().next() else {
-            continue;
-        };
-        if last.is_some_and(|last| !is_unspaced_char(last) && !is_unspaced_char(first)) {
-            out.push(' ');
-        }
-        out.push_str(text);
-        last = text.chars().last();
-    }
-    out
-}
-
-/// Joins overlapped chunk transcripts. When the model reports word times
-/// (Cohere Transcribe 2 does), every word is assigned to the chunk whose core
-/// span `[start, end)` holds its midpoint: each word is emitted once, from
-/// the decode that had overlap context around it, and nothing depends on the
-/// two decodes agreeing on the overlapped text. Falls back to text
-/// suffix/prefix dedupe when word times are missing.
-fn stitch_transcripts(
-    transcripts: &[Transcript],
-    spans: &[(usize, usize)],
-    inputs: &[OverlapInput],
-) -> (String, Vec<usize>, StitchSummary) {
-    let n = transcripts.len();
-    if n == 0 {
-        return (String::new(), Vec::new(), StitchSummary::default());
-    }
-    // A chunk with no speech can come back with no text and no words; that is
-    // fine for word-time assignment. Only a non-empty chunk missing its word
-    // times forces the text fallback.
-    if transcripts
-        .iter()
-        .all(|t| !t.words.is_empty() || t.text.trim().is_empty())
-    {
-        let mut deduped = vec![0usize; n];
-        let mut texts: Vec<String> = Vec::with_capacity(n);
-        let mut summary = StitchSummary {
-            mode: "timestamps".to_string(),
-            boundaries: n.saturating_sub(1),
-            matched_boundaries: n.saturating_sub(1),
-            ..Default::default()
-        };
-        for (i, transcript) in transcripts.iter().enumerate() {
-            let (core_start, core_end) = spans[i];
-            let input_start = inputs[i].start as i64;
-            let mut kept: Vec<Unit> = Vec::new();
-            let mut dropped = 0usize;
-            for word in &transcript.words {
-                let abs0 = input_start + word.t0_ms.max(0) * 16;
-                let abs1 = input_start + word.t1_ms.max(0) * 16;
-                let mid = (abs0 + abs1) / 2;
-                let keep = mid >= core_start as i64 && (mid < core_end as i64 || i + 1 == n);
-                if keep {
-                    kept.push(word_unit(&word.text));
-                } else {
-                    dropped += 1;
-                }
-            }
-            summary.words_kept += kept.len();
-            summary.words_dropped += dropped;
-            deduped[i] = dropped;
-            texts.push(join_units(&kept));
-        }
-        return (join_texts(&texts), deduped, summary);
-    }
-    let texts: Vec<&str> = transcripts.iter().map(|t| t.text.as_str()).collect();
-    let overlaps: Vec<f64> = inputs.iter().map(|input| input.overlap_secs).collect();
-    let (text, deduped, mut summary) = stitch_texts(&texts, &overlaps);
-    summary.mode = "text".to_string();
-    (text, deduped, summary)
-}
-
-/// Joins chunk transcripts, removing the duplicated text of overlapped audio:
-/// the longest suffix of the text so far that matches the next chunk's prefix
-/// (bounded by what the overlapped seconds could hold) is dropped from the
-/// later chunk. Returns the merged text, the units dropped from each chunk,
-/// and match statistics.
-fn stitch_texts(texts: &[&str], overlaps_secs: &[f64]) -> (String, Vec<usize>, StitchSummary) {
-    let mut summary = StitchSummary::default();
-    let mut deduped = vec![0usize; texts.len()];
-    let mut acc: Vec<Unit> = Vec::new();
-    for (i, text) in texts.iter().enumerate() {
-        let units = tokenize(text);
-        if i == 0 {
-            acc.extend(units);
-            continue;
-        }
-        let ov = overlaps_secs.get(i).copied().unwrap_or(0.0);
-        summary.boundaries += 1;
-        // Rough upper bound of what the overlapped audio holds: speech is
-        // rarely over ~8 units/s even for character-level scripts.
-        let expected = (ov.max(0.0) * 8.0).ceil() as usize;
-        summary.expected_units += expected;
-        let prev_norm: Vec<&str> = acc
-            .iter()
-            .filter(|u| !u.norm.is_empty())
-            .map(|u| u.norm.as_str())
-            .collect();
-        let cur_norm: Vec<&str> = units
-            .iter()
-            .filter(|u| !u.norm.is_empty())
-            .map(|u| u.norm.as_str())
-            .collect();
-        let cap = expected.max(1) + 4;
-        let max_k = prev_norm.len().min(cur_norm.len()).min(cap);
-        let mut k = 0usize;
-        if ov > 0.05 {
-            for cand in (1..=max_k).rev() {
-                if prev_norm[prev_norm.len() - cand..] == cur_norm[..cand] {
-                    k = cand;
-                    break;
-                }
-            }
-        }
-        if k > 0 {
-            summary.matched_boundaries += 1;
-            summary.matched_units += k;
-        } else if ov > 0.05 {
-            summary.unmatched_boundaries += 1;
-        }
-        let drop_units = if k == 0 {
-            0
-        } else {
-            let mut seen = 0usize;
-            let mut idx = units.len();
-            for (ui, u) in units.iter().enumerate() {
-                if u.norm.is_empty() {
-                    continue;
-                }
-                if seen == k {
-                    idx = ui;
-                    break;
-                }
-                seen += 1;
-            }
-            idx
-        };
-        deduped[i] = drop_units;
-        acc.extend(units.into_iter().skip(drop_units));
-    }
-    let mut out = String::new();
-    let mut prev_unspaced = false;
-    for (i, u) in acc.iter().enumerate() {
-        if i > 0 && !prev_unspaced && !u.unspaced {
-            out.push(' ');
-        }
-        out.push_str(&u.raw);
-        prev_unspaced = u.unspaced;
-    }
-    (out, deduped, summary)
 }
 
 fn dbfs(value: f64) -> f64 {
@@ -1229,7 +1002,7 @@ fn run_corpus_inner(app: &AppHandle, tm: &TranscriptionManager, args: &CliArgs) 
 
 #[cfg(test)]
 mod tests {
-    use super::{overlap_inputs, parse_chunk_profile, stitch_texts, tokenize, OverlapInput};
+    use super::{overlap_inputs, parse_chunk_profile, OverlapInput};
 
     const RATE: f64 = 16_000.0;
 
@@ -1292,60 +1065,6 @@ mod tests {
         assert_eq!(inputs[0].ready_at, 0.625);
         assert_eq!(inputs[1].end, 10000);
         assert_eq!(inputs[1].ready_at, 0.625);
-    }
-
-    #[test]
-    fn stitch_removes_duplicated_overlap_words() {
-        let texts = [
-            "Hello world, this is",
-            "this is a test.",
-            "a test. And more",
-        ];
-        let overlaps = [0.0, 1.0, 0.5];
-        let (text, deduped, summary) = stitch_texts(&texts, &overlaps);
-        assert_eq!(text, "Hello world, this is a test. And more");
-        assert_eq!(deduped, vec![0, 2, 2]);
-        assert_eq!(summary.boundaries, 2);
-        assert_eq!(summary.matched_boundaries, 2);
-        assert_eq!(summary.unmatched_boundaries, 0);
-        assert_eq!(summary.matched_units, 4);
-    }
-
-    #[test]
-    fn stitch_handles_unspaced_scripts() {
-        let texts = ["今天天气很好", "天气很好我们去公园吧", "公园吧。"];
-        let overlaps = [0.0, 1.0, 0.5];
-        let (text, deduped, summary) = stitch_texts(&texts, &overlaps);
-        // The duplicated tail is dropped with its attached punctuation.
-        assert_eq!(text, "今天天气很好我们去公园吧");
-        assert_eq!(deduped, vec![0, 4, 3]);
-        assert_eq!(summary.matched_boundaries, 2);
-    }
-
-    #[test]
-    fn stitch_keeps_text_when_overlap_does_not_match() {
-        let texts = ["one two three", "four five six"];
-        let overlaps = [0.0, 0.5];
-        let (text, deduped, summary) = stitch_texts(&texts, &overlaps);
-        assert_eq!(text, "one two three four five six");
-        assert_eq!(deduped, vec![0, 0]);
-        assert_eq!(summary.unmatched_boundaries, 1);
-        // Zero overlap never deduplicates, even with identical boundary words.
-        let (text, deduped, summary) = stitch_texts(&["a b", "b c"], &[0.0, 0.0]);
-        assert_eq!(text, "a b b c");
-        assert_eq!(deduped, vec![0, 0]);
-        assert_eq!(summary.unmatched_boundaries, 0);
-    }
-
-    #[test]
-    fn tokenize_keeps_punctuation_and_scripts() {
-        let units = tokenize("Hello, world! 你好，世界。");
-        let raws: Vec<&str> = units.iter().map(|u| u.raw.as_str()).collect();
-        assert_eq!(raws, vec!["Hello,", "world!", "你", "好，", "世", "界。"]);
-        let norms: Vec<&str> = units.iter().map(|u| u.norm.as_str()).collect();
-        assert_eq!(norms, vec!["hello", "world", "你", "好", "世", "界"]);
-        assert!(!units[0].unspaced);
-        assert!(units[2].unspaced);
     }
 
     #[test]
