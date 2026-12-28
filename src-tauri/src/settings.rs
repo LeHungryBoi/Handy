@@ -575,6 +575,13 @@ pub struct AppSettings {
     pub live_chunk_max_secs: f64,
     #[serde(default = "default_live_chunk_min_secs")]
     pub live_chunk_min_secs: f64,
+    /// Context overlap around each live chunk's cut, in seconds: the previous
+    /// chunk's tail prepended to the decode input and the following audio
+    /// appended to it. Read through [`AppSettings::live_chunk_overlap`].
+    #[serde(default = "default_live_chunk_overlap_prev_secs")]
+    pub live_chunk_overlap_prev_secs: f64,
+    #[serde(default = "default_live_chunk_overlap_next_secs")]
+    pub live_chunk_overlap_next_secs: f64,
     #[serde(default)]
     pub language_detection: LanguageDetectionMode,
     /// Seconds of speech the language detector hears (debug). Read through
@@ -670,11 +677,22 @@ fn default_live_chunk_min_secs() -> f64 {
     2.5
 }
 
+fn default_live_chunk_overlap_prev_secs() -> f64 {
+    0.0
+}
+
+fn default_live_chunk_overlap_next_secs() -> f64 {
+    0.0
+}
+
 /// Bounds for the live chunking timing settings, in seconds.
 pub const LIVE_CHUNK_PAUSE_SECS: std::ops::RangeInclusive<f64> = 0.3..=3.0;
 pub const LIVE_CHUNK_TARGET_SECS: std::ops::RangeInclusive<f64> = 2.0..=15.0;
 pub const LIVE_CHUNK_MAX_SECS: std::ops::RangeInclusive<f64> = 4.0..=25.0;
 pub const LIVE_CHUNK_MIN_SECS: std::ops::RangeInclusive<f64> = 1.0..=5.0;
+/// Bounds for the live chunk overlap context settings, in seconds.
+pub const LIVE_CHUNK_OVERLAP_PREV_SECS: std::ops::RangeInclusive<f64> = 0.0..=3.0;
+pub const LIVE_CHUNK_OVERLAP_NEXT_SECS: std::ops::RangeInclusive<f64> = 0.0..=3.0;
 /// Hard ceiling (seconds) above a long-form model's soft live chunk length:
 /// cutting waits for natural pauses between `max_chunk` and this ceiling.
 pub const LIVE_LONG_FORM_HARD_CAP_SECS: f64 = 40.0;
@@ -1126,6 +1144,8 @@ pub fn get_default_settings() -> AppSettings {
         live_chunk_target_secs: default_live_chunk_target_secs(),
         live_chunk_max_secs: default_live_chunk_max_secs(),
         live_chunk_min_secs: default_live_chunk_min_secs(),
+        live_chunk_overlap_prev_secs: default_live_chunk_overlap_prev_secs(),
+        live_chunk_overlap_next_secs: default_live_chunk_overlap_next_secs(),
         language_detection: LanguageDetectionMode::default(),
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
@@ -1183,6 +1203,29 @@ impl AppSettings {
             profile.with_soft_max(LIVE_LONG_FORM_HARD_CAP_SECS)
         } else {
             profile
+        }
+    }
+
+    /// Context overlap around each live chunk cut, clamped to its slider's
+    /// bounds. Both zero by default (the accuracy-first profile needs none).
+    pub fn live_chunk_overlap(&self) -> crate::managers::transcription::OverlapSpec {
+        let clamp = |value: f64, bounds: std::ops::RangeInclusive<f64>| {
+            let (lo, hi) = bounds.into_inner();
+            if value.is_finite() {
+                value.clamp(lo, hi)
+            } else {
+                lo
+            }
+        };
+        crate::managers::transcription::OverlapSpec {
+            prev_secs: clamp(
+                self.live_chunk_overlap_prev_secs,
+                LIVE_CHUNK_OVERLAP_PREV_SECS,
+            ),
+            next_secs: clamp(
+                self.live_chunk_overlap_next_secs,
+                LIVE_CHUNK_OVERLAP_NEXT_SECS,
+            ),
         }
     }
 
@@ -1843,6 +1886,26 @@ mod tests {
         assert_eq!(profile.target, 5 * RATE);
         assert_eq!(profile.max_chunk, 5 * RATE);
         assert_eq!(profile.pause, 4800);
+    }
+
+    #[test]
+    fn live_chunk_overlap_defaults_off_and_clamps() {
+        const RATE: f64 = 16_000.0;
+        let defaults = get_default_settings();
+        let overlap = defaults.live_chunk_overlap();
+        assert_eq!(overlap.prev_secs, 0.0);
+        assert_eq!(overlap.next_secs, 0.0);
+        assert!(overlap.is_zero());
+
+        let mut settings = defaults;
+        settings.live_chunk_overlap_prev_secs = 9.0;
+        settings.live_chunk_overlap_next_secs = -1.0;
+        let overlap = settings.live_chunk_overlap();
+        assert_eq!(overlap.prev_samples(), (3.0 * RATE) as usize);
+        assert_eq!(overlap.next_samples(), 0);
+
+        settings.live_chunk_overlap_next_secs = 1.0;
+        assert_eq!(settings.live_chunk_overlap().next_samples(), RATE as usize);
     }
 
     #[test]

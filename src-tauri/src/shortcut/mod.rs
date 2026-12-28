@@ -1473,6 +1473,26 @@ pub fn change_live_chunk_min_setting(app: AppHandle, secs: f64) -> Result<(), St
 
 #[tauri::command]
 #[specta::specta]
+pub fn change_live_chunk_overlap_prev_setting(app: AppHandle, secs: f64) -> Result<(), String> {
+    let (min, max) = settings::LIVE_CHUNK_OVERLAP_PREV_SECS.into_inner();
+    let mut settings = settings::get_settings(&app);
+    settings.live_chunk_overlap_prev_secs = secs.clamp(min, max);
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_live_chunk_overlap_next_setting(app: AppHandle, secs: f64) -> Result<(), String> {
+    let (min, max) = settings::LIVE_CHUNK_OVERLAP_NEXT_SECS.into_inner();
+    let mut settings = settings::get_settings(&app);
+    settings.live_chunk_overlap_next_secs = secs.clamp(min, max);
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn change_vad_backend_setting(app: AppHandle, backend: VadBackend) -> Result<(), String> {
     if settings::get_settings(&app).vad_backend == backend {
         return Ok(());

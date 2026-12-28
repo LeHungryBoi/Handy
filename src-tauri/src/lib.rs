@@ -536,6 +536,12 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
         }
     }
 
+    // --bench-corpus: run over a directory of WAVs, loading the model once.
+    if args.bench_corpus.is_some() {
+        let tm = app.state::<Arc<TranscriptionManager>>();
+        return crate::managers::transcription::run_bench_corpus(app, tm.inner().as_ref(), args);
+    }
+
     let Some(wav) = args.transcribe_file.clone() else {
         return 0;
     };
@@ -613,7 +619,34 @@ fn run_headless_transcription(app: &AppHandle, args: &CliArgs) -> i32 {
             },
             None => get_settings(app).live_chunk_profile(),
         };
-        let report = match tm.bench_live_chunked(&samples, &model_id, profile) {
+        let overlap = crate::managers::transcription::OverlapSpec {
+            prev_secs: args.overlap_prev,
+            next_secs: args.overlap_next,
+        };
+        if args.bench_live_native {
+            let report = match tm.bench_live_path(&samples, &model_id, profile, overlap) {
+                Ok(report) => report,
+                Err(e) => {
+                    eprintln!("error: --bench-live-native failed: {:#}", e);
+                    return 1;
+                }
+            };
+            if args.json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{}", json),
+                    Err(e) => {
+                        eprintln!("error: failed to serialize report: {}", e);
+                        return 1;
+                    }
+                }
+            } else {
+                println!("chunks={} text: {}", report.chunks, report.text);
+            }
+            return 0;
+        }
+        let report = match tm
+            .bench_live_chunked_overlap(&samples, &model_id, profile, overlap, true, false)
+        {
             Ok(report) => report,
             Err(e) => {
                 eprintln!("error: --bench-live failed: {:#}", e);
@@ -778,6 +811,8 @@ pub fn run(cli_args: CliArgs) {
             shortcut::change_live_chunk_target_setting,
             shortcut::change_live_chunk_max_setting,
             shortcut::change_live_chunk_min_setting,
+            shortcut::change_live_chunk_overlap_prev_setting,
+            shortcut::change_live_chunk_overlap_next_setting,
             shortcut::change_vad_backend_setting,
             shortcut::change_filler_word_removal_enabled_setting,
             shortcut::change_chinese_script_setting,
@@ -889,8 +924,10 @@ pub fn run(cli_args: CliArgs) {
 
     // The headless path must run as its own instance (see the single-instance
     // note below), not forward to an already-running app.
-    let headless_mode =
-        cli_args.transcribe_file.is_some() || cli_args.list_devices || cli_args.list_models;
+    let headless_mode = cli_args.transcribe_file.is_some()
+        || cli_args.list_devices
+        || cli_args.list_models
+        || cli_args.bench_corpus.is_some();
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()

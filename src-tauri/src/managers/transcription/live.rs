@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use log::{debug, error, info};
 use transcribe_cpp::StreamOptions;
 
-use super::chunked::{ChunkSetup, ChunkedDecode, PendingSetup};
+use super::chunked::{ChunkSettings, ChunkSetup, ChunkedDecode, PendingSetup};
 use super::debug::DebugReporter;
 use super::policy::LiveDecode;
 use super::{
-    emit_stream_text, join_chunks, lock_perf, PreviewScript, RunOutcome, RunSetup,
+    emit_stream_text, join_chunked, lock_perf, PreviewScript, RunOutcome, RunSetup,
     StreamFinalizeReply, StreamPerf, TranscriptionManager,
 };
 use crate::audio_toolkit::OutputLanguageEvidence;
@@ -64,6 +64,7 @@ impl<'a> LiveSession<'a> {
                 info!("Live chunked decoding started (model '{}')", model_id);
                 let backend = settings.vad_backend;
                 let profile = settings.live_chunk_profile_for_model(info.supports_long_form);
+                let overlap = settings.live_chunk_overlap();
                 LiveDecoder::Chunked(Box::new(ChunkedDecode::new(
                     tm,
                     tm.engine.cancel_mark(),
@@ -74,7 +75,7 @@ impl<'a> LiveSession<'a> {
                     })),
                     model_id,
                     backend,
-                    profile,
+                    ChunkSettings { profile, overlap },
                     Some(debug),
                 )))
             }
@@ -122,7 +123,7 @@ fn finish_chunks(
     }
     let while_recording = chunks.decoded();
     match chunks.finish() {
-        Ok((transcripts, setup)) => {
+        Ok((transcripts, setup, spans)) => {
             if while_recording > 0 {
                 info!(
                     "{} of {} chunks were decoded while recording",
@@ -130,7 +131,7 @@ fn finish_chunks(
                     transcripts.len()
                 );
             }
-            let (text, model_detected_language) = join_chunks(transcripts);
+            let (text, model_detected_language) = join_chunked(transcripts, &spans);
             Ok(Some(RunOutcome {
                 setup,
                 text,

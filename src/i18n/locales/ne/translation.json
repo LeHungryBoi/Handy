@@ -621,6 +621,40 @@
         "max": {
           "title": "Maximum Chunk Length",
           "description": "A live chunk is force-split at this length when no long enough pause has cut it first."
+        },
+        "preset": {
+          "title": "Chunking Strategy",
+          "description": "Ready-made live chunking profiles from testing on 195 real recordings. Pick one, or fine-tune the sliders below (changing any slider switches this to Custom).",
+          "options": {
+            "accuracy": {
+              "label": "Accuracy First (default)",
+              "description": "Longest chunks (12 s target, 25 s soft max, 1 s pause), no overlap. Lowest error rate in testing (0.8% WER); about 0.65 s from release to text."
+            },
+            "balanced": {
+              "label": "Balanced + Context Before",
+              "description": "Shorter chunks (6 s target, 10 s soft max, 0.5 s pause) with 1 s of the previous audio before each cut. About 0.42 s from release to text with no extra text lag; 2.2% WER in testing."
+            },
+            "fast_context": {
+              "label": "Fast + Context Both Sides",
+              "description": "Same short chunks with 1 s of audio before and after each cut. Best accuracy of the fast profiles (2.1% WER), about 0.44 s from release to text; the lookahead delays on-screen text by about 1 s while recording."
+            },
+            "fastest": {
+              "label": "Fastest",
+              "description": "Cuts at nearly every pause (4 s target, 7 s soft max, 1.5 s min, 0.3 s pause), no overlap. Lowest latency (about 0.39 s from release to text), most boundary errors (2.5% WER)."
+            },
+            "custom": {
+              "label": "Custom",
+              "description": "Current values do not match a preset; adjust the sliders below."
+            }
+          }
+        },
+        "overlapPrev": {
+          "title": "Chunk Context Before",
+          "description": "Seconds of the previous chunk's audio prepended to each chunk when decoding, so the model hears across the cut. Reduces boundary errors on short chunks with no extra wait; costs a little decode time. Deduplicated by word timestamps when the model provides them (Cohere), otherwise by text matching."
+        },
+        "overlapNext": {
+          "title": "Chunk Context After (Lookahead)",
+          "description": "Seconds of the following audio appended to each chunk. Helps boundary accuracy further, but delays that chunk's text by the same amount while you are still recording (the final text after you stop is not delayed) and costs more decode time."
         }
       },
       "languageDetection": {

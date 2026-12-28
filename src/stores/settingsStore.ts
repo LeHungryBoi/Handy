@@ -198,6 +198,10 @@ const settingUpdaters: {
     commands.changeLiveChunkMaxSetting(value as number),
   live_chunk_min_secs: (value) =>
     commands.changeLiveChunkMinSetting(value as number),
+  live_chunk_overlap_prev_secs: (value) =>
+    commands.changeLiveChunkOverlapPrevSetting(value as number),
+  live_chunk_overlap_next_secs: (value) =>
+    commands.changeLiveChunkOverlapNextSetting(value as number),
   vad_backend: async (value) => {
     const result = await commands.changeVadBackendSetting(value as VadBackend);
     if (result.status === "error") {

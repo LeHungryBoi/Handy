@@ -439,6 +439,22 @@ async changeLiveChunkMinSetting(secs: number) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async changeLiveChunkOverlapPrevSetting(secs: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_live_chunk_overlap_prev_setting", { secs }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async changeLiveChunkOverlapNextSetting(secs: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_live_chunk_overlap_next_setting", { secs }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changeVadBackendSetting(backend: VadBackend) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_vad_backend_setting", { backend }) };
@@ -1230,7 +1246,13 @@ long_form_chunking?: boolean;
  * Live chunking timing, in seconds. Read through
  * [`AppSettings::live_chunk_profile`], which clamps and orders them.
  */
-live_chunk_pause_secs?: number; live_chunk_target_secs?: number; live_chunk_max_secs?: number; live_chunk_min_secs?: number; language_detection?: LanguageDetectionMode; 
+live_chunk_pause_secs?: number; live_chunk_target_secs?: number; live_chunk_max_secs?: number; live_chunk_min_secs?: number; 
+/**
+ * Context overlap around each live chunk's cut, in seconds: the previous
+ * chunk's tail prepended to the decode input and the following audio
+ * appended to it. Read through [`AppSettings::live_chunk_overlap`].
+ */
+live_chunk_overlap_prev_secs?: number; live_chunk_overlap_next_secs?: number; language_detection?: LanguageDetectionMode; 
 /**
  * Seconds of speech the language detector hears (debug). Read through
  * [`AppSettings::language_detection_window_samples`], which clamps it.
