@@ -5,6 +5,7 @@
 
 use log::warn;
 use std::sync::Arc;
+use std::time::Instant;
 use tauri::{AppHandle, Manager};
 
 use crate::actions::ACTION_MAP;
@@ -26,11 +27,16 @@ use crate::TranscriptionCoordinator;
 /// * `binding_id` - The ID of the binding (e.g., "transcribe", "cancel")
 /// * `hotkey_string` - The string representation of the hotkey
 /// * `is_pressed` - Whether this is a key press (true) or release (false)
+/// * `first_released_at` - For a release of a modifier-only chord: when its
+///   first modifier came up, if earlier than the full release (see
+///   `handy_keys::HotkeyEvent::first_released_at`). Hold-vs-tap is measured to
+///   this instant, not to the last key-up.
 pub fn handle_shortcut_event(
     app: &AppHandle,
     binding_id: &str,
     hotkey_string: &str,
     is_pressed: bool,
+    first_released_at: Option<Instant>,
 ) {
     let settings = get_settings(app);
 
@@ -43,6 +49,7 @@ pub fn handle_shortcut_event(
                 is_pressed,
                 settings.shortcut_activation,
                 std::time::Duration::from_millis(settings.hold_threshold_ms),
+                first_released_at,
             );
         } else {
             warn!("TranscriptionCoordinator is not initialized");

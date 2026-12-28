@@ -262,6 +262,13 @@ pub enum HotkeyState {
 pub struct HotkeyEvent {
     pub id: HotkeyId,
     pub state: HotkeyState,
+    /// [Handy fork] For `Released` events of a modifier-only hotkey: when the
+    /// chord first started to come apart (the first modifier lifted), if that
+    /// was earlier than the final release. `None` when the release itself was
+    /// the first key-up. Lets consumers measure how long the chord was held
+    /// without having to wait for the last modifier to come up.
+    #[serde(skip)]
+    pub first_released_at: Option<std::time::Instant>,
 }
 
 /// Event emitted during key recording

@@ -101,9 +101,12 @@ fn finish_without_text(
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-/// How long a press-triggered stop waits for its hotkey to be released before
-/// pasting anyway. The gate normally opens within milliseconds of the press.
-const KEY_RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Safety net for a press-triggered stop whose hotkey release never arrives
+/// (e.g. a lost key-up): how long the paste waits before going out anyway.
+/// A normal release opens the gate as soon as both modifiers are up, so this
+/// only bounds the lost-event case — holding one key after the other is up
+/// must not make the text appear early.
+const KEY_RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Deadline for the whole post-processing step, retries included. The HTTP
 /// client only bounds connecting, so an endpoint that accepts the request and
@@ -934,10 +937,11 @@ impl ShortcutAction for TranscribeAction {
 
                                         // A toggle (or locked hold-or-toggle) stop
                                         // ends the recording on key-down: hold the
-                                        // paste until the hotkey is fully released,
-                                        // so the injected chord cannot combine with
-                                        // still-held hotkey modifiers in the
-                                        // focused app.
+                                        // paste until every modifier of the hotkey
+                                        // is released, so the injected chord cannot
+                                        // combine with still-held hotkey modifiers
+                                        // in the focused app and the text only
+                                        // appears after the user lets go.
                                         if let Some(coordinator) =
                                             ah_clone.try_state::<TranscriptionCoordinator>()
                                         {

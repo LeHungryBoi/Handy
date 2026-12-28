@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::listener::{BlockingHotkeys, KeyboardListener};
@@ -13,8 +14,11 @@ use crate::types::{Hotkey, HotkeyEvent, HotkeyId, HotkeyState, KeyEvent};
 struct ManagerState {
     hotkeys: HashMap<HotkeyId, Hotkey>,
     next_id: u32,
-    /// Track which hotkeys are currently pressed
-    pressed_hotkeys: HashSet<HotkeyId>,
+    /// Track which hotkeys are currently pressed. The value records when a
+    /// modifier-only chord first started to come apart (a partial release),
+    /// so `Released` can still report how long the chord was held when the
+    /// last modifier finally comes up.
+    pressed_hotkeys: HashMap<HotkeyId, Option<Instant>>,
 }
 
 impl ManagerState {
@@ -22,7 +26,7 @@ impl ManagerState {
         Self {
             hotkeys: HashMap::new(),
             next_id: 0,
-            pressed_hotkeys: HashSet::new(),
+            pressed_hotkeys: HashMap::new(),
         }
     }
 
@@ -38,16 +42,17 @@ impl ManagerState {
                 .filter(|(&id, hotkey)| {
                     hotkey.modifiers.matches(event.modifiers)
                         && hotkey.key == event.key
-                        && !self.pressed_hotkeys.contains(&id)
+                        && !self.pressed_hotkeys.contains_key(&id)
                 })
                 .map(|(&id, _)| id)
                 .collect();
 
             for id in to_press {
-                self.pressed_hotkeys.insert(id);
+                self.pressed_hotkeys.insert(id, None);
                 results.push(HotkeyEvent {
                     id,
                     state: HotkeyState::Pressed,
+                    first_released_at: None,
                 });
             }
         } else {
@@ -64,32 +69,51 @@ impl ManagerState {
             // modifier event (key == None) whose modifiers still match must
             // not release it either (e.g. tapping Shift while a Cmd-only
             // hotkey is held).
-            let to_release: Vec<HotkeyId> = self
-                .hotkeys
-                .iter()
-                .filter(|(&id, hotkey)| {
-                    if !self.pressed_hotkeys.contains(&id) {
-                        return false;
-                    }
-                    match hotkey.key {
-                        Some(_) => {
-                            (event.key.is_some() && hotkey.key == event.key)
-                                || (event.key.is_none()
-                                    && !hotkey.modifiers.matches(event.modifiers))
-                        }
-                        None => {
-                            event.key.is_none() && (event.modifiers & hotkey.modifiers).is_empty()
-                        }
-                    }
-                })
-                .map(|(&id, _)| id)
-                .collect();
+            //
+            // The first partial release is remembered so the final `Released`
+            // carries `first_released_at`: hold-vs-tap classification must be
+            // measured to when the user started letting go, not to the last
+            // key-up (which includes the stagger between the two releases).
+            let mut to_release: Vec<(HotkeyId, Option<Instant>)> = Vec::new();
+            let mut first_partials: Vec<HotkeyId> = Vec::new();
 
-            for id in to_release {
+            for (&id, hotkey) in &self.hotkeys {
+                let Some(first_released_at) = self.pressed_hotkeys.get(&id) else {
+                    continue;
+                };
+                match hotkey.key {
+                    Some(_) => {
+                        if (event.key.is_some() && hotkey.key == event.key)
+                            || (event.key.is_none() && !hotkey.modifiers.matches(event.modifiers))
+                        {
+                            to_release.push((id, *first_released_at));
+                        }
+                    }
+                    None => {
+                        if event.key.is_none() && (event.modifiers & hotkey.modifiers).is_empty() {
+                            to_release.push((id, *first_released_at));
+                        } else if event.key.is_none()
+                            && !hotkey.modifiers.matches(event.modifiers)
+                            && first_released_at.is_none()
+                        {
+                            first_partials.push(id);
+                        }
+                    }
+                }
+            }
+
+            for id in first_partials {
+                if let Some(slot) = self.pressed_hotkeys.get_mut(&id) {
+                    *slot = Some(Instant::now());
+                }
+            }
+
+            for (id, first_released_at) in to_release {
                 self.pressed_hotkeys.remove(&id);
                 results.push(HotkeyEvent {
                     id,
                     state: HotkeyState::Released,
+                    first_released_at,
                 });
             }
         }
@@ -367,7 +391,7 @@ mod tests {
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].id, id);
             assert_eq!(results[0].state, HotkeyState::Pressed);
-            assert!(state.pressed_hotkeys.contains(&id));
+            assert!(state.pressed_hotkeys.contains_key(&id));
         }
 
         #[test]
@@ -388,7 +412,7 @@ mod tests {
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].id, id);
             assert_eq!(results[0].state, HotkeyState::Released);
-            assert!(!state.pressed_hotkeys.contains(&id));
+            assert!(!state.pressed_hotkeys.contains_key(&id));
         }
 
         #[test]
@@ -418,7 +442,7 @@ mod tests {
             // Press Cmd+K
             let event = make_key_event(Modifiers::CMD_LEFT, Some(Key::K), true);
             state.process_event(&event);
-            assert!(state.pressed_hotkeys.contains(&id));
+            assert!(state.pressed_hotkeys.contains_key(&id));
 
             // Release Cmd (while K is still held) - modifier event
             let event = make_modifier_event(Modifiers::empty(), false, Modifiers::CMD_LEFT);
@@ -426,7 +450,7 @@ mod tests {
 
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].state, HotkeyState::Released);
-            assert!(!state.pressed_hotkeys.contains(&id));
+            assert!(!state.pressed_hotkeys.contains_key(&id));
         }
 
         #[test]
@@ -536,14 +560,14 @@ mod tests {
             // must NOT be released
             let event = make_modifier_event(Modifiers::CMD_LEFT, false, Modifiers::SHIFT_LEFT);
             assert_eq!(state.process_event(&event).len(), 0);
-            assert!(state.pressed_hotkeys.contains(&id));
+            assert!(state.pressed_hotkeys.contains_key(&id));
 
             // Cmd up — now it releases
             let event = make_modifier_event(Modifiers::empty(), false, Modifiers::CMD_LEFT);
             let results = state.process_event(&event);
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].state, HotkeyState::Released);
-            assert!(!state.pressed_hotkeys.contains(&id));
+            assert!(!state.pressed_hotkeys.contains_key(&id));
         }
 
         #[test]
@@ -555,7 +579,7 @@ mod tests {
 
             let event = make_modifier_event(Modifiers::CMD_LEFT, true, Modifiers::CMD_LEFT);
             state.process_event(&event);
-            assert!(state.pressed_hotkeys.contains(&id));
+            assert!(state.pressed_hotkeys.contains_key(&id));
 
             let event = make_modifier_event(Modifiers::empty(), false, Modifiers::CMD_LEFT);
             let results = state.process_event(&event);
@@ -586,14 +610,14 @@ mod tests {
             // chord is still held by the other one, so the hotkey stays pressed.
             let event = make_modifier_event(Modifiers::SHIFT_LEFT, false, Modifiers::CMD_LEFT);
             assert_eq!(state.process_event(&event).len(), 0);
-            assert!(state.pressed_hotkeys.contains(&id));
+            assert!(state.pressed_hotkeys.contains_key(&id));
 
             // Releasing the last modifier ends the chord.
             let event = make_modifier_event(Modifiers::empty(), false, Modifiers::SHIFT_LEFT);
             let results = state.process_event(&event);
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].state, HotkeyState::Released);
-            assert!(!state.pressed_hotkeys.contains(&id));
+            assert!(!state.pressed_hotkeys.contains_key(&id));
         }
 
         /// [Handy fork] Ctrl+Alt style side-specific chord: lifting Ctrl while
@@ -620,14 +644,83 @@ mod tests {
             // Ctrl up, Alt still held: no release.
             let event = make_modifier_event(Modifiers::OPT_LEFT, false, Modifiers::CTRL_LEFT);
             assert_eq!(state.process_event(&event).len(), 0);
-            assert!(state.pressed_hotkeys.contains(&id));
+            assert!(state.pressed_hotkeys.contains_key(&id));
 
             // Alt up: the chord is fully released.
             let event = make_modifier_event(Modifiers::empty(), false, Modifiers::OPT_LEFT);
             let results = state.process_event(&event);
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].state, HotkeyState::Released);
-            assert!(!state.pressed_hotkeys.contains(&id));
+            assert!(!state.pressed_hotkeys.contains_key(&id));
+        }
+
+        /// [Handy fork] The first partial release is remembered and reported
+        /// on the final Released event so hold-vs-tap classification can be
+        /// measured to when the user started letting go.
+        #[test]
+        fn released_event_reports_first_partial_release_time() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CTRL_LEFT | Modifiers::OPT_LEFT, None).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            let pressed = state.process_event(&make_modifier_event(
+                Modifiers::CTRL_LEFT | Modifiers::OPT_LEFT,
+                true,
+                Modifiers::OPT_LEFT,
+            ));
+            assert_eq!(pressed[0].state, HotkeyState::Pressed);
+            assert_eq!(pressed[0].first_released_at, None);
+
+            // Partial release: no event, but the time is remembered.
+            let before = Instant::now();
+            let partial = make_modifier_event(Modifiers::CTRL_LEFT, false, Modifiers::OPT_LEFT);
+            assert!(state.process_event(&partial).is_empty());
+            let after = Instant::now();
+
+            // Re-pressing the released modifier does not clear the memory.
+            assert!(state
+                .process_event(&make_modifier_event(
+                    Modifiers::CTRL_LEFT | Modifiers::OPT_LEFT,
+                    true,
+                    Modifiers::OPT_LEFT,
+                ))
+                .is_empty());
+
+            // Final release carries the first partial release time.
+            let final_release =
+                make_modifier_event(Modifiers::empty(), false, Modifiers::CTRL_LEFT);
+            let released = state.process_event(&final_release);
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].state, HotkeyState::Released);
+            let first = released[0]
+                .first_released_at
+                .expect("partial release time must be reported");
+            assert!(first >= before && first <= after);
+        }
+
+        /// A single-modifier chord has no earlier partial release, so
+        /// `first_released_at` is `None` on its release.
+        #[test]
+        fn single_modifier_release_has_no_earlier_partial_release() {
+            let mut state = ManagerState::new();
+            let hotkey = Hotkey::new(Modifiers::CMD, None).unwrap();
+            let id = HotkeyId(0);
+            state.hotkeys.insert(id, hotkey);
+
+            state.process_event(&make_modifier_event(
+                Modifiers::CMD_LEFT,
+                true,
+                Modifiers::CMD_LEFT,
+            ));
+            let results = state.process_event(&make_modifier_event(
+                Modifiers::empty(),
+                false,
+                Modifiers::CMD_LEFT,
+            ));
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].state, HotkeyState::Released);
+            assert_eq!(results[0].first_released_at, None);
         }
 
         /// [Handy fork] Pressing Ctrl again while Alt is still held does not
@@ -667,7 +760,7 @@ mod tests {
             .is_empty());
             // Alt up while Ctrl is held: still part of the chord.
             assert!(release(&mut state, Modifiers::CTRL_LEFT, Modifiers::OPT_LEFT).is_empty());
-            assert!(state.pressed_hotkeys.contains(&id));
+            assert!(state.pressed_hotkeys.contains_key(&id));
             // Ctrl up: released.
             let results = release(&mut state, Modifiers::empty(), Modifiers::CTRL_LEFT);
             assert_eq!(results.len(), 1);
@@ -683,12 +776,12 @@ mod tests {
 
             let event = make_key_event(Modifiers::CMD_LEFT, Some(Key::K), true);
             state.process_event(&event);
-            assert!(state.pressed_hotkeys.contains(&id));
+            assert!(state.pressed_hotkeys.contains_key(&id));
 
             // Release of a different key while Cmd+K is held — no release
             let event = make_key_event(Modifiers::CMD_LEFT, Some(Key::J), false);
             assert_eq!(state.process_event(&event).len(), 0);
-            assert!(state.pressed_hotkeys.contains(&id));
+            assert!(state.pressed_hotkeys.contains_key(&id));
         }
 
         #[test]

@@ -176,6 +176,12 @@ struct InputEvent {
     /// a hold and the just-started recording stops with zero samples
     /// (#2089). The loop passes this as the `now` of `on_input`.
     received_at: Instant,
+    /// For a release of a modifier-only chord (e.g. Ctrl+Alt): when its first
+    /// modifier came up, if that was earlier than the full release. The
+    /// hold-vs-tap duration is measured to this instant so releasing the two
+    /// keys with a human stagger does not turn a tap into a hold; the session
+    /// itself still ends only when the last modifier is released.
+    first_released_at: Option<Instant>,
 }
 
 impl InputEvent {
@@ -340,7 +346,9 @@ impl CoordinatorState {
                     binding_id: input.binding_id,
                     hotkey_string: input.hotkey_string,
                     deadline: now + RELEASE_GRACE,
-                    released_at: now,
+                    // Measure the hold to when the user started letting go
+                    // (the first modifier up), not to the last one.
+                    released_at: input.first_released_at.unwrap_or(now),
                 });
                 return None;
             }
@@ -446,7 +454,13 @@ impl CoordinatorState {
             // A release that was not deferred (one is already pending for this
             // binding): resolve it immediately rather than dropping it.
             let threshold = input.effective_hold_threshold();
-            return self.finish_hold(input.binding_id, input.hotkey_string, now, threshold);
+            let released_at = input.first_released_at.unwrap_or(now);
+            return self.finish_hold(
+                input.binding_id,
+                input.hotkey_string,
+                released_at,
+                threshold,
+            );
         }
         None
     }
@@ -770,6 +784,8 @@ impl TranscriptionCoordinator {
 
     /// Send a keyboard input event for a transcribe binding. `hold_threshold`
     /// only matters for [`ShortcutActivation::HoldOrToggle`].
+    /// `first_released_at` is the first-modifier release time for a
+    /// modifier-only chord release, if it was earlier than the full release.
     pub fn send_input(
         &self,
         binding_id: &str,
@@ -777,6 +793,7 @@ impl TranscriptionCoordinator {
         is_pressed: bool,
         mode: ShortcutActivation,
         hold_threshold: Duration,
+        first_released_at: Option<Instant>,
     ) {
         self.send(
             binding_id,
@@ -785,6 +802,7 @@ impl TranscriptionCoordinator {
             mode,
             hold_threshold,
             false,
+            first_released_at,
         );
     }
 
@@ -798,6 +816,7 @@ impl TranscriptionCoordinator {
             ShortcutActivation::Toggle,
             Duration::ZERO,
             true,
+            None,
         );
     }
 
@@ -809,6 +828,7 @@ impl TranscriptionCoordinator {
         mode: ShortcutActivation,
         hold_threshold: Duration,
         external: bool,
+        first_released_at: Option<Instant>,
     ) {
         if self
             .tx
@@ -820,6 +840,7 @@ impl TranscriptionCoordinator {
                 hold_threshold,
                 external,
                 received_at: Instant::now(),
+                first_released_at,
             }))
             .is_err()
         {
@@ -1096,6 +1117,7 @@ mod tests {
             hold_threshold: Duration::ZERO,
             external: false,
             received_at: Instant::now(),
+            first_released_at: None,
         }
     }
 
@@ -1236,6 +1258,7 @@ mod tests {
                     hold_threshold: Duration::ZERO,
                     external: true,
                     received_at: at,
+                    first_released_at: None,
                 },
                 at,
             )
@@ -1299,6 +1322,7 @@ mod tests {
             hold_threshold: Duration::ZERO,
             external,
             received_at: Instant::now(),
+            first_released_at: None,
         }
     }
 
@@ -1425,6 +1449,7 @@ mod tests {
             hold_threshold: HOLD_THRESHOLD,
             external: false,
             received_at: Instant::now(),
+            first_released_at: None,
         }
     }
 
@@ -2049,5 +2074,94 @@ mod tests {
             waiter.join().unwrap(),
             "release must wake the waiting paste"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Hold-vs-tap classification on a modifier-only chord (Ctrl+Alt).
+    // The full release arrives only when the last modifier comes up, but the
+    // user started letting go at the first modifier's release. The hold
+    // duration must be measured to that first release, or a tap with a human
+    // stagger between the two key-ups is misread as a hold and the just-started
+    // recording stops immediately.
+    // ---------------------------------------------------------------------
+
+    /// Release event carrying the first-modifier release time separately from
+    /// the full-release time (`received_at`).
+    fn input_released_at(
+        mode: ShortcutActivation,
+        t0: Instant,
+        first_released_at: Option<Instant>,
+        received_at: Instant,
+    ) -> InputEvent {
+        let mut ev = input(mode, false);
+        ev.received_at = received_at;
+        ev.first_released_at = first_released_at;
+        let _ = t0;
+        ev
+    }
+
+    #[test]
+    fn staggered_tap_still_locks_using_first_release_time() {
+        let mode = ShortcutActivation::HoldOrToggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        let mut press = input(mode, true);
+        press.received_at = t0;
+        assert!(matches!(
+            state.on_input(press, t0),
+            Some(Effect::Start { .. })
+        ));
+
+        // Alt comes up 120ms after the chord completed, Ctrl 380ms later:
+        // 500ms to the full release, but only 120ms of actual press.
+        let release = input_released_at(mode, t0, Some(t0 + ms(120)), t0 + ms(500));
+        assert!(state.on_input(release, t0 + ms(500)).is_none());
+        assert!(
+            state.on_grace_expired().is_none(),
+            "120ms press must classify as a tap even though the last key came up at 500ms"
+        );
+        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
+        assert!(state.is_locked());
+    }
+
+    #[test]
+    fn staggered_hold_stops_using_first_release_time() {
+        let mode = ShortcutActivation::HoldOrToggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        let mut press = input(mode, true);
+        press.received_at = t0;
+        assert!(matches!(
+            state.on_input(press, t0),
+            Some(Effect::Start { .. })
+        ));
+
+        // Held 800ms, then the two modifiers come up 400ms apart.
+        let release = input_released_at(mode, t0, Some(t0 + ms(800)), t0 + ms(1200));
+        assert!(state.on_input(release, t0 + ms(1200)).is_none());
+        assert!(
+            matches!(state.on_grace_expired(), Some(Effect::Stop { .. })),
+            "800ms hold must stop when the full release resolves"
+        );
+    }
+
+    #[test]
+    fn release_without_first_release_time_falls_back_to_event_time() {
+        let mode = ShortcutActivation::HoldOrToggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        let mut press = input(mode, true);
+        press.received_at = t0;
+        state.on_input(press, t0);
+
+        let release = input_released_at(mode, t0, None, t0 + ms(800));
+        assert!(state.on_input(release, t0 + ms(800)).is_none());
+        assert!(matches!(
+            state.on_grace_expired(),
+            Some(Effect::Stop { .. })
+        ));
     }
 }

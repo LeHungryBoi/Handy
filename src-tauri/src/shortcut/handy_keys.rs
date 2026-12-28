@@ -128,7 +128,13 @@ impl HandyKeysState {
                         binding_id, hotkey_string, event.state
                     );
                     let is_pressed = event.state == HotkeyState::Pressed;
-                    handle_shortcut_event(&app, binding_id, hotkey_string, is_pressed);
+                    handle_shortcut_event(
+                        &app,
+                        binding_id,
+                        hotkey_string,
+                        is_pressed,
+                        event.first_released_at,
+                    );
                 }
             }
 
