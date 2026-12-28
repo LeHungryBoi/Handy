@@ -43,7 +43,10 @@ mod job;
 mod live;
 pub mod policy;
 
-pub use bench::{parse_chunk_profile, print_report as print_live_bench};
+pub use bench::{
+    parse_chunk_profile, print_report as print_live_bench, run_corpus as run_bench_corpus,
+    OverlapSpec,
+};
 pub use debug::DecodeDebugEvent;
 pub use job::ChunkControl;
 

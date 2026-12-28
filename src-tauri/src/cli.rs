@@ -75,6 +75,44 @@ pub struct CliArgs {
     #[arg(long, value_name = "TARGET,MAX,MIN")]
     pub chunk_secs: Option<String>,
 
+    /// Seconds of previous-chunk audio prepended to each --bench-live chunk.
+    #[arg(long, value_name = "SECS", default_value_t = 0.0)]
+    pub overlap_prev: f64,
+
+    /// Seconds of next-chunk audio appended to each --bench-live chunk (its
+    /// decode waits until that audio has been recorded).
+    #[arg(long, value_name = "SECS", default_value_t = 0.0)]
+    pub overlap_next: f64,
+
+    /// Run the headless benchmark over every WAV in this directory instead of
+    /// a single --transcribe-file. Loads the model once and appends one JSON
+    /// row per (file, config) to --bench-out; existing rows are skipped.
+    #[arg(long, value_name = "DIR")]
+    pub bench_corpus: Option<PathBuf>,
+
+    /// JSONL output for --bench-corpus (appended; resumable).
+    #[arg(long, value_name = "JSONL")]
+    pub bench_out: Option<PathBuf>,
+
+    /// Config matrix JSON for --bench-corpus: {"configs": [{"name", "kind":
+    /// "live"|"reference", "target", "max", "min", "pause", "lookback",
+    /// "soft_max", "overlap_prev", "overlap_next"}]}.
+    #[arg(long, value_name = "JSON")]
+    pub bench_configs: Option<PathBuf>,
+
+    /// With --bench-corpus: skip WAVs shorter than this many seconds.
+    #[arg(long, value_name = "SECS", default_value_t = 0.0)]
+    pub bench_min_secs: f64,
+
+    /// With --bench-corpus: only score the VAD and report speech/pause
+    /// statistics (no model load, no decode).
+    #[arg(long)]
+    pub bench_vad_only: bool,
+
+    /// With --bench-corpus: keep each chunk's transcript text in live rows.
+    #[arg(long)]
+    pub bench_chunk_texts: bool,
+
     /// Emit --transcribe-file results as JSON.
     #[arg(long)]
     pub json: bool,
