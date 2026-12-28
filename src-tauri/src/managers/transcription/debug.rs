@@ -184,6 +184,9 @@ pub struct ChunkDebugInfo {
     pub realtime_factor: Option<f64>,
     pub chars: Option<u32>,
     pub error: Option<String>,
+    /// Decoded text of this chunk once `done` (converted to the configured
+    /// Chinese script; final filler/cleanup still runs on release).
+    pub text: Option<String>,
 }
 
 /// Counters of a streaming (non-chunked) live decode.
@@ -277,6 +280,9 @@ pub struct DecodeDebugEvent {
     pub cut_threshold_secs: f64,
     /// Chunks cut so far, in order.
     pub chunks: Vec<ChunkDebugInfo>,
+    /// Joined text of all `done` chunks so far, in chunk order with the same
+    /// spacing rules as the final transcript. Empty unless live-chunked.
+    pub preview_text: String,
     /// Whether chunks decode in parallel. Always false: the single stream
     /// worker decodes one chunk at a time and queues the audio that arrives
     /// meanwhile.
@@ -347,6 +353,7 @@ fn blank_event(session: u32, mode: &str, reason: &str) -> DecodeDebugEvent {
         window_secs: WINDOW_SECS,
         cut_threshold_secs: 0.0,
         chunks: Vec::new(),
+        preview_text: String::new(),
         parallel: false,
         stream: None,
         stage: "recording".to_string(),
@@ -567,6 +574,7 @@ impl DebugReporter {
                 realtime_factor: None,
                 chars: None,
                 error: None,
+                text: None,
             });
             refresh_chunker_view(&mut shared.event, chunker, "recording", &self.clock);
             true
@@ -589,6 +597,7 @@ impl DebugReporter {
                 realtime_factor: None,
                 chars: None,
                 error: None,
+                text: None,
             });
             refresh_chunker_view(&mut shared.event, chunker, "recording", &self.clock);
             true
@@ -602,6 +611,7 @@ impl DebugReporter {
         elapsed: Duration,
         audio_secs: f64,
         chars: usize,
+        text: &str,
     ) {
         self.update(|shared| {
             let elapsed_secs = elapsed.as_secs_f64().max(1e-6);
@@ -610,7 +620,16 @@ impl DebugReporter {
                 chunk.elapsed_ms = Some(elapsed.as_millis().min(u32::MAX as u128) as u32);
                 chunk.realtime_factor = Some(audio_secs / elapsed_secs);
                 chunk.chars = Some(chars.min(u32::MAX as usize) as u32);
+                chunk.text = Some(text.to_string());
             }
+            let texts: Vec<&str> = shared
+                .event
+                .chunks
+                .iter()
+                .filter(|c| c.state == "done")
+                .filter_map(|c| c.text.as_deref())
+                .collect();
+            shared.event.preview_text = chunking::join_transcripts(&texts);
             refresh_chunker_view(&mut shared.event, chunker, "recording", &self.clock);
             true
         });

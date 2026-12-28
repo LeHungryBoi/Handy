@@ -1,9 +1,14 @@
-import React from "react";
+import React, { useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import type { ChunkDebugInfo, DecodeDebugEvent } from "@/bindings";
+import type {
+  ChunkDebugInfo,
+  DecodeDebugEvent,
+  StreamTextEvent,
+} from "@/bindings";
 
 interface DebugOverlayProps {
   debug: DecodeDebugEvent | null;
+  streamText: StreamTextEvent;
   levels: number[];
   captureReady: boolean;
   visible: boolean;
@@ -37,7 +42,80 @@ const chunkTitle = (c: ChunkDebugInfo) => {
     return `${range} · ${c.elapsed_ms ?? 0}ms · ${(c.realtime_factor ?? 0).toFixed(1)}x RT`;
   }
   if (c.state === "failed") return `${range} · ${c.error ?? "failed"}`;
+  if (c.text) return `${range}\n${c.text}`;
   return `${range}…`;
+};
+
+/**
+ * Live transcript preview card: finished chunks' text (or native streaming
+ * committed + tentative text) with a stick-to-bottom scroller that lets go
+ * when the user scrolls up to read earlier lines.
+ */
+const PreviewTextBox: React.FC<{
+  label: string;
+  committed: string;
+  tentative?: string;
+  finalizing?: boolean;
+  finalizingText?: string;
+  showCaret?: boolean;
+  hint: string;
+  meta?: string;
+}> = ({
+  label,
+  committed,
+  tentative = "",
+  finalizing = false,
+  finalizingText,
+  showCaret = true,
+  hint,
+  meta,
+}) => {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pinnedRef = useRef(true);
+  const hasText = committed.length > 0 || tentative.length > 0;
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && pinnedRef.current) el.scrollTop = el.scrollHeight;
+  }, [committed, tentative]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 16;
+  };
+
+  return (
+    <div className={`dbg-preview${hasText ? " has-text" : ""}`}>
+      <div className="dbg-preview-cap" dir="ltr">
+        <span className="dbg-preview-title">{label}</span>
+        {meta && <span className="dbg-preview-meta">{meta}</span>}
+        <span className="dbg-grow" />
+        {finalizing && hasText && finalizingText && (
+          <span className="dbg-preview-meta">{finalizingText}</span>
+        )}
+      </div>
+      <div
+        className="dbg-preview-scroll"
+        ref={scrollRef}
+        onScroll={handleScroll}
+        dir="ltr"
+      >
+        {hasText ? (
+          <p className="dbg-preview-p" dir="auto">
+            <span className="dbg-preview-committed">{committed}</span>
+            {committed && tentative ? " " : ""}
+            <span className="dbg-preview-tentative">{tentative}</span>
+            {!finalizing && showCaret && <span className="scaret" />}
+          </p>
+        ) : (
+          <span className="dbg-preview-empty" dir="auto">
+            {hint}
+          </span>
+        )}
+      </div>
+    </div>
+  );
 };
 
 /** Live VAD state as a short label + color class. */
@@ -453,6 +531,7 @@ const DebugProgressPlaceholder: React.FC<{
  */
 const DebugOverlay: React.FC<DebugOverlayProps> = ({
   debug,
+  streamText,
   levels,
   captureReady,
   visible,
@@ -613,6 +692,17 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
               </div>
             )}
 
+            {mode === "stream" && (
+              <PreviewTextBox
+                label="STREAM PREVIEW"
+                committed={streamText.committed}
+                tentative={streamText.tentative}
+                finalizing={debug.stage !== "recording"}
+                finalizingText="finishing…"
+                hint="streaming model: text appears here continuously as you speak…"
+              />
+            )}
+
             {(mode === "chunked" || mode === "none") && (
               <>
                 <DebugProgress
@@ -621,6 +711,21 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
                   variant={variant}
                 />
                 <RawWindow debug={debug} minimal={minimal} />
+
+                {mode === "chunked" && (
+                  <PreviewTextBox
+                    label="CHUNK PREVIEW"
+                    committed={debug.preview_text}
+                    finalizing={debug.stage !== "recording"}
+                    finalizingText="finishing tail…"
+                    meta={
+                      chunks.some((c) => c.state === "done")
+                        ? `${chunks.filter((c) => c.state === "done").length} chunks`
+                        : undefined
+                    }
+                    hint={`text from finished chunks appears here (cut tail decodes on release) · ${debug.cut_secs.toFixed(1)}s cut so far`}
+                  />
+                )}
 
                 {mode === "none" &&
                   (debug.stage === "finalizing" ? (
@@ -713,7 +818,11 @@ const DebugOverlay: React.FC<DebugOverlayProps> = ({
                         </div>
                       )}
                       {chunks.map((c) => (
-                        <div key={c.index} className={`dbg-chunk ${c.state}`}>
+                        <div
+                          key={c.index}
+                          className={`dbg-chunk ${c.state}`}
+                          title={c.text ?? undefined}
+                        >
                           <span className="dbg-cidx">#{c.index}</span>
                           <span className="dbg-crange">
                             {fmtSecs(c.gated_start_secs)} –{" "}

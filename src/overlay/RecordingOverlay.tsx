@@ -388,6 +388,7 @@ const RecordingOverlay: React.FC = () => {
     return (
       <DebugOverlay
         debug={debugInfo}
+        streamText={streamText}
         levels={levels}
         captureReady={captureReady}
         visible={isVisible}
