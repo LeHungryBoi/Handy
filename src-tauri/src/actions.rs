@@ -101,6 +101,10 @@ fn finish_without_text(
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// How long a press-triggered stop waits for its hotkey to be released before
+/// pasting anyway. The gate normally opens within milliseconds of the press.
+const KEY_RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Deadline for the whole post-processing step, retries included. The HTTP
 /// client only bounds connecting, so an endpoint that accepts the request and
 /// never answers would otherwise hold the dictation until a proxy gives up.
@@ -922,6 +926,33 @@ impl ShortcutAction for TranscribeAction {
                                         if rm_for_paste.was_cancelled_since(cancel_generation) {
                                             debug!(
                                                 "Transcription operation cancelled before paste"
+                                            );
+                                            utils::hide_recording_overlay(&ah_clone);
+                                            set_tray_state(&ah_clone, TrayIconState::Idle);
+                                            return;
+                                        }
+
+                                        // A toggle (or locked hold-or-toggle) stop
+                                        // ends the recording on key-down: hold the
+                                        // paste until the hotkey is fully released,
+                                        // so the injected chord cannot combine with
+                                        // still-held hotkey modifiers in the
+                                        // focused app.
+                                        if let Some(coordinator) =
+                                            ah_clone.try_state::<TranscriptionCoordinator>()
+                                        {
+                                            if !coordinator
+                                                .wait_for_key_release(KEY_RELEASE_WAIT_TIMEOUT)
+                                            {
+                                                debug!(
+                                                    "Hotkey still held after {:?}; pasting anyway",
+                                                    KEY_RELEASE_WAIT_TIMEOUT
+                                                );
+                                            }
+                                        }
+                                        if rm_for_paste.was_cancelled_since(cancel_generation) {
+                                            debug!(
+                                                "Transcription operation cancelled while waiting for the hotkey release"
                                             );
                                             utils::hide_recording_overlay(&ah_clone);
                                             set_tray_state(&ah_clone, TrayIconState::Idle);

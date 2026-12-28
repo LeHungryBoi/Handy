@@ -211,6 +211,11 @@ transcribe-cpp = { version = "0.6.0", default-features = false, features = [
 [patch.crates-io]
 tao = { git = "https://github.com/cjpais/tao", rev = "0d64c7bd716b7b24e092353c7839a728118927cc" }
 tao-macros = { git = "https://github.com/cjpais/tao", rev = "0d64c7bd716b7b24e092353c7839a728118927cc" }
+# [Handy fork] Vendored 0.3.5 + one fix: a modifier-only hotkey (e.g.
+# ctrl_left+alt_left) releases only when all of its modifiers are up, instead
+# of on the first partial release. See vendor/handy-keys and
+# FORK_MAINTENANCE.md ("Modifier-only hotkey release").
+handy-keys = { path = "vendor/handy-keys" }
 
 [dev-dependencies]
 tempfile = "3"
