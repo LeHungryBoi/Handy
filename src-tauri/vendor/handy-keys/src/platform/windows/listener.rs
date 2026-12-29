@@ -34,18 +34,28 @@ use super::keycode::{is_altgr_phantom_ctrl, map_key, vk_to_modifier};
 
 const HOOK_LOOP_TIMEOUT_MS: u32 = 10;
 
-/// Modifiers whose lone press-and-release makes the shell activate a menu:
-/// Win opens the Start menu, Alt focuses the active window's menu bar.
-const MENU_MODIFIERS: Modifiers = Modifiers::CMD.union(Modifiers::OPT);
+/// Modifiers whose lone press-and-release is misread when we swallow the key
+/// that followed them:
+/// - Win/Alt: the shell activates a menu (Win opens the Start menu, Alt
+///   focuses the active menu bar).
+/// - Shift/Ctrl: IMEs such as Microsoft Pinyin treat a modifier press+release
+///   with no intervening key as a lone modifier tap and toggle Chinese/English
+///   mode. Swallowing e.g. Shift+V hides the V from the IME, so releasing
+///   Shift would flip the user's input mode.
+const MENU_MODIFIERS: Modifiers = Modifiers::CMD
+    .union(Modifiers::OPT)
+    .union(Modifiers::SHIFT)
+    .union(Modifiers::CTRL);
 
-/// Unassigned virtual key injected as the "menu mask" (AutoHotkey's default
+/// Unassigned virtual key injected as the inert mask (AutoHotkey's default
 /// mask key). The shell arms its menu when a Win/Alt down→up pair passes
 /// with no other key in between; when we swallow the real key of a Win/Alt
 /// hotkey, this inert keystroke is substituted so the modifier release no
-/// longer reads as a lone tap (cjpais/Handy#917). The VK maps to nothing in
-/// this crate (`vk_to_modifier` and `map_key` both return None), so even
-/// without the dwExtraInfo marker it could never be blocked on its way to
-/// the shell.
+/// longer reads as a lone tap (cjpais/Handy#917). The same substitute defeats
+/// the IME lone-modifier heuristic for swallowed Shift/Ctrl hotkeys. The VK
+/// maps to nothing in this crate (`vk_to_modifier` and `map_key` both return
+/// None), so even without the dwExtraInfo marker it could never be blocked on
+/// its way to the shell.
 const MENU_MASK_VK: u16 = 0xE8;
 
 /// dwExtraInfo marker stamped on injected mask events so the keyboard hook
@@ -93,9 +103,10 @@ struct HookContext {
     /// phantom's own events, but GetAsyncKeyState still reports LCtrl as
     /// down while AltGr is held, so reconciliation must not adopt it.
     altgr_phantom_ctrl: bool,
-    /// A menu mask has been injected for the current Win/Alt hold. One per
-    /// hold defuses the shell's menu heuristic for the whole hold; cleared
-    /// once no Win/Alt modifier remains held.
+    /// An inert mask has been injected for the current modifier hold. One per
+    /// hold defuses the shell's menu heuristic and the IME lone-modifier
+    /// heuristic for the whole hold; cleared once no CMD/OPT/SHIFT/CTRL
+    /// modifier remains held.
     menu_mask_sent: bool,
     /// Modifier keys whose press was blocked as (part of) a modifier-only
     /// hotkey. Their autorepeat presses and their release are blocked too:
@@ -783,19 +794,20 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     }
 }
 
-/// Whether blocking this event must be accompanied by a menu-mask injection:
-/// a real event is being swallowed while a Win/Alt modifier is held, and the
-/// current hold has not been masked yet. Key-ups need masking too: a key
-/// pressed *before* the modifier and released during the hold has its up
-/// blocked, but its down passed to the shell before the hold began, so it
-/// never disarmed the menu heuristic (verified live: without the up-mask,
-/// F20↓ Win↓ F20↑ Win↑ with Win+F20 blocked opens Start). `already_sent`
-/// dedupes auto-repeat, release edges, and later events within one hold.
+/// Whether blocking this event must be accompanied by an inert-mask
+/// injection: a real event is being swallowed while a Win/Alt/Shift/Ctrl
+/// modifier is held, and the current hold has not been masked yet. Key-ups
+/// need masking too: a key pressed *before* the modifier and released during
+/// the hold has its up blocked, but its down passed to the shell before the
+/// hold began, so it never disarmed the menu heuristic (verified live:
+/// without the up-mask, F20↓ Win↓ F20↑ Win↑ with Win+F20 blocked opens
+/// Start). `already_sent` dedupes auto-repeat, release edges, and later
+/// events within one hold.
 fn needs_menu_mask(should_block: bool, modifiers: Modifiers, already_sent: bool) -> bool {
     should_block && !already_sent && modifiers.intersects(MENU_MODIFIERS)
 }
 
-/// Inject a press+release of the menu mask key via SendInput. Must be called
+/// Inject a press+release of the mask key via SendInput. Must be called
 /// outside the HOOK_CONTEXT borrow, since the injected events re-enter the
 /// keyboard hook on this thread's next message pump.
 fn send_menu_mask() {
@@ -1070,9 +1082,14 @@ mod tests {
     }
 
     #[test]
-    fn menu_mask_not_for_ctrl_shift_combos() {
-        // Ctrl/Shift releases trigger no shell menu; no mask needed.
-        assert!(!needs_menu_mask(
+    fn menu_mask_defuses_lone_shift_and_ctrl_ime_switches() {
+        // Ctrl/Shift do not open a shell menu, but Microsoft Pinyin can treat
+        // a press+release of Shift/Ctrl with no visible key as a lone tap and
+        // toggle Chinese/English. Swallowing the key of a Shift/Ctrl hotkey
+        // therefore needs the inert mask too.
+        assert!(needs_menu_mask(true, Modifiers::SHIFT_LEFT, false));
+        assert!(needs_menu_mask(true, Modifiers::CTRL_LEFT, false));
+        assert!(needs_menu_mask(
             true,
             Modifiers::CTRL_LEFT | Modifiers::SHIFT_LEFT,
             false

@@ -52,25 +52,44 @@ const Pasteboard: React.FC = () => {
   const activeIndex =
     entries.length === 0 ? -1 : Math.min(selected, entries.length - 1);
 
+  const handleKey = useCallback(
+    (key: string) => {
+      if (key === "Escape") {
+        close();
+      } else if (key === "ArrowDown" && entries.length > 0) {
+        setSelected((index) => Math.min(index + 1, entries.length - 1));
+      } else if (key === "ArrowUp" && entries.length > 0) {
+        setSelected((index) => Math.max(index - 1, 0));
+      } else if (key === "Enter" && activeIndex >= 0) {
+        choose(entries[activeIndex].id);
+      }
+    },
+    [activeIndex, choose, close, entries],
+  );
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (
+        event.key === "Escape" ||
+        event.key === "ArrowDown" ||
+        event.key === "ArrowUp" ||
+        event.key === "Enter"
+      ) {
         event.preventDefault();
-        close();
-      } else if (event.key === "ArrowDown" && entries.length > 0) {
-        event.preventDefault();
-        setSelected((index) => Math.min(index + 1, entries.length - 1));
-      } else if (event.key === "ArrowUp" && entries.length > 0) {
-        event.preventDefault();
-        setSelected((index) => Math.max(index - 1, 0));
-      } else if (event.key === "Enter" && activeIndex >= 0) {
-        event.preventDefault();
-        choose(entries[activeIndex].id);
+        handleKey(event.key);
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeIndex, choose, close, entries]);
+    // Windows: the picker is non-activating and never receives window focus,
+    // so ↑/↓/Enter/Esc arrive from the capture helper in Rust.
+    const unlisten = listen<string>("pasteboard-key", (event) => {
+      handleKey(event.payload);
+    });
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      unlisten.then((stop) => stop()).catch(console.error);
+    };
+  }, [handleKey]);
 
   useEffect(() => {
     const node = listRef.current?.querySelector<HTMLElement>(

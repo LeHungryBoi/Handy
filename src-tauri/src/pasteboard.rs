@@ -6,9 +6,11 @@
 //! choosing an entry delivers that text to the app the user was in before the
 //! picker opened through the exact same output path (`clipboard::paste`) as a
 //! live dictation, honoring the single configured `paste_method`. On Windows
-//! the picker opens next to the text caret (like
-//! Win+V), falling back to the mouse cursor or the foreground window, and hides
-//! itself when another window takes foreground focus.
+//! the picker opens next to the text caret (like Win+V), falling back to the
+//! mouse cursor or the foreground window, and is shown without activating so
+//! the app the user is typing in keeps foreground focus, its IME mode and its
+//! input; while visible it captures ↑/↓/Enter/Esc and hides on an outside click
+//! or when another window takes foreground focus.
 
 use crate::clipboard;
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
@@ -441,7 +443,173 @@ mod previous_foreground {
     pub use imp::{remember, restore};
 }
 
+/// Keyboard/pointer handling for the non-activating Windows picker.
+///
+/// A focused picker window moves the user's IME context away from the app they
+/// are typing in, and on Windows 11 Microsoft Pinyin resets that app's
+/// Chinese/English mode when focus returns (tao's `set_focus` fallback also
+/// injects an Alt tap, which while Shift is held forms the Alt+Shift
+/// input-language hotkey). The picker is therefore created with
+/// `WS_EX_NOACTIVATE` and never takes focus. While it is visible, a small
+/// helper thread grabs just ↑/↓/Enter/Esc with `RegisterHotKey`, forwards them
+/// to the picker UI as `pasteboard-key` events, and hides the picker when the
+/// user clicks outside it or another window takes the foreground.
+#[cfg(target_os = "windows")]
+mod picker_capture {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+
+    use log::warn;
+    use tauri::{AppHandle, Emitter};
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+        MsgWaitForMultipleObjects, PeekMessageW, MSG, PM_REMOVE, QS_ALLINPUT, WM_HOTKEY,
+    };
+
+    use super::{hide_pasteboard_on_main, WINDOW_LABEL};
+
+    /// Event the picker UI listens for; payload is a DOM-style key name.
+    const KEY_EVENT: &str = "pasteboard-key";
+
+    const ID_ARROW_UP: i32 = 0x484B_0001;
+    const ID_ARROW_DOWN: i32 = 0x484B_0002;
+    const ID_ENTER: i32 = 0x484B_0003;
+    const ID_ESCAPE: i32 = 0x484B_0004;
+
+    const HOTKEYS: [(i32, u32, &str); 4] = [
+        (ID_ARROW_UP, 0x26, "ArrowUp"),
+        (ID_ARROW_DOWN, 0x28, "ArrowDown"),
+        (ID_ENTER, 0x0D, "Enter"),
+        (ID_ESCAPE, 0x1B, "Escape"),
+    ];
+
+    struct Session {
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+    /// Start capturing picker keys. Replaces any previous session.
+    pub(super) fn start(app: &AppHandle, picker: HWND) {
+        stop();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let app = app.clone();
+        let picker = picker.0 as isize;
+        // The app the user is typing in. Showing the picker non-activating
+        // leaves it foreground; switching to anything else hides the picker.
+        let foreground = unsafe { GetForegroundWindow() };
+        let owner = if foreground.0 as isize == picker {
+            0
+        } else {
+            foreground.0 as isize
+        };
+        match thread::Builder::new()
+            .name("pasteboard-capture".into())
+            .spawn(move || run(app, picker, owner, thread_stop))
+        {
+            Ok(handle) => {
+                let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(Session {
+                    stop,
+                    handle: Some(handle),
+                });
+            }
+            Err(e) => warn!("Failed to start pasteboard capture: {e}"),
+        }
+    }
+
+    /// Stop the capture helper (called whenever the picker hides).
+    pub(super) fn stop() {
+        let session = {
+            let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take()
+        };
+        if let Some(mut session) = session {
+            session.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = session.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn hide_soon(app: &AppHandle) {
+        let app = app.clone();
+        let _ = app
+            .clone()
+            .run_on_main_thread(move || hide_pasteboard_on_main(&app));
+    }
+
+    fn run(app: AppHandle, picker: isize, owner: isize, stop: Arc<AtomicBool>) {
+        let mut registered = Vec::new();
+        for (id, vk, _) in HOTKEYS {
+            // SAFETY: registering a hotkey on this thread's message queue.
+            if unsafe { RegisterHotKey(None, id, HOT_KEY_MODIFIERS(0), vk) }.is_ok() {
+                registered.push(id);
+            } else {
+                warn!("Failed to register pasteboard key {vk:#x}");
+            }
+        }
+        let picker_hwnd = HWND(picker as *mut core::ffi::c_void);
+        let mut msg = MSG::default();
+        let mut prev_lbutton = false;
+        while !stop.load(Ordering::SeqCst) {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_HOTKEY {
+                        let id = msg.wParam.0 as i32;
+                        if let Some((_, _, key)) = HOTKEYS.iter().find(|(h, _, _)| *h == id) {
+                            if let Err(e) = app.emit_to(WINDOW_LABEL, KEY_EVENT, *key) {
+                                warn!("Failed to forward pasteboard key: {e}");
+                            }
+                        }
+                    }
+                }
+                if !IsWindowVisible(picker_hwnd).as_bool() {
+                    break;
+                }
+                let foreground = GetForegroundWindow();
+                if foreground != picker_hwnd && owner != 0 && foreground.0 as isize != owner {
+                    hide_soon(&app);
+                    break;
+                }
+                let down = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
+                if down && !prev_lbutton {
+                    let mut pt = POINT::default();
+                    let mut rect = RECT::default();
+                    let inside = GetCursorPos(&mut pt).is_ok()
+                        && GetWindowRect(picker_hwnd, &mut rect).is_ok()
+                        && pt.x >= rect.left
+                        && pt.x < rect.right
+                        && pt.y >= rect.top
+                        && pt.y < rect.bottom;
+                    if !inside {
+                        hide_soon(&app);
+                        break;
+                    }
+                }
+                prev_lbutton = down;
+                let _ = MsgWaitForMultipleObjects(None, false, 10, QS_ALLINPUT);
+            }
+        }
+        for id in registered {
+            // SAFETY: unregistering hotkeys registered on this thread.
+            unsafe {
+                let _ = UnregisterHotKey(None, id);
+            }
+        }
+    }
+}
+
 fn hide_pasteboard_on_main(app: &AppHandle) {
+    #[cfg(target_os = "windows")]
+    picker_capture::stop();
     if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
         if let Err(e) = window.hide() {
             warn!("Failed to hide the pasteboard window: {e}");
@@ -452,37 +620,6 @@ fn hide_pasteboard_on_main(app: &AppHandle) {
 /// Hide the picker (Esc, or after a transcript was chosen).
 pub fn hide_pasteboard(app: &AppHandle) {
     hide_pasteboard_on_main(app);
-}
-
-/// Win+V style dismissal: hide only when the picker is still on screen and a
-/// different top-level window is now in the foreground. Focus moving from our
-/// top-level HWND to its own WebView2 child keeps `is_foreground == true` and
-/// must not close the picker under the user's mouse.
-fn should_dismiss_on_focus_loss(is_visible: bool, is_foreground: bool) -> bool {
-    is_visible && !is_foreground
-}
-
-#[cfg(target_os = "windows")]
-fn hide_pasteboard_if_not_foreground(app: &AppHandle) {
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-
-    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
-        return;
-    };
-    let is_visible = window.is_visible().unwrap_or(false);
-    let is_foreground = match window.hwnd() {
-        // SAFETY: GetForegroundWindow takes no arguments; comparing handles is
-        // read-only and the picker HWND is alive while `window` is held.
-        Ok(hwnd) => {
-            let foreground = unsafe { GetForegroundWindow() };
-            foreground == hwnd
-        }
-        Err(_) => true,
-    };
-    if should_dismiss_on_focus_loss(is_visible, is_foreground) {
-        debug!("Pasteboard lost foreground focus; hiding picker");
-        hide_pasteboard_on_main(app);
-    }
 }
 
 fn position_before_show(window: &tauri::WebviewWindow) {
@@ -497,23 +634,39 @@ fn position_before_show(window: &tauri::WebviewWindow) {
     }
 }
 
+/// Reveals the picker. On Windows it is shown non-activating (the window is
+/// created with `WS_EX_NOACTIVATE`) so the user's app keeps foreground focus,
+/// its IME language/mode and its input without any focus hand-off; other
+/// platforms give the picker focus as before.
+fn reveal_pasteboard_window(app: &AppHandle, window: &tauri::WebviewWindow) {
+    if let Err(e) = window.show() {
+        warn!("Failed to show the pasteboard window: {e}");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = window.hwnd() {
+            picker_capture::start(app, hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 fn show_pasteboard_on_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
         // The shortcut toggles: a second press puts the picker away.
         if window.is_visible().unwrap_or(false) {
-            if let Err(e) = window.hide() {
-                warn!("Failed to hide the pasteboard window: {e}");
-            }
+            hide_pasteboard_on_main(app);
             previous_foreground::restore();
             return;
         }
         previous_foreground::remember();
         position_before_show(&window);
-        if let Err(e) = window.show() {
-            warn!("Failed to show the pasteboard window: {e}");
-        }
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        reveal_pasteboard_window(app, &window);
         if let Err(e) = window.emit(REFRESH_EVENT, ()) {
             debug!("Could not tell the pasteboard window to refresh: {e}");
         }
@@ -540,6 +693,14 @@ fn show_pasteboard_on_main(app: &AppHandle) {
     .focused(false)
     .visible(false);
 
+    #[cfg(target_os = "windows")]
+    {
+        // `WS_EX_NOACTIVATE`: showing or clicking the picker must never take
+        // focus from the app the user is typing in. A focused picker made
+        // Windows 11 Microsoft Pinyin reset that app's Chinese/English mode on
+        // every Shift+V.
+        builder = builder.focusable(false);
+    }
     #[cfg(not(target_os = "windows"))]
     {
         builder = builder.center();
@@ -551,27 +712,8 @@ fn show_pasteboard_on_main(app: &AppHandle) {
 
     match builder.build() {
         Ok(window) => {
-            #[cfg(target_os = "windows")]
-            {
-                let app = app.clone();
-                window.on_window_event(move |event| {
-                    if matches!(event, tauri::WindowEvent::Focused(false)) {
-                        // Check foreground ownership after Windows finishes
-                        // switching activation, not mid-dispatch.
-                        let app = app.clone();
-                        let _ = app.clone().run_on_main_thread(move || {
-                            hide_pasteboard_if_not_foreground(&app);
-                        });
-                    }
-                });
-            }
-
             position_before_show(&window);
-            if let Err(e) = window.show() {
-                warn!("Failed to show the pasteboard window: {e}");
-            }
-            let _ = window.unminimize();
-            let _ = window.set_focus();
+            reveal_pasteboard_window(app, &window);
             debug!("Pasteboard window created");
         }
         Err(e) => error!("Failed to create the pasteboard window: {e}"),
@@ -714,16 +856,6 @@ mod tests {
     fn unknown_id_has_no_text() {
         let pasteboard = Pasteboard::new();
         assert!(pasteboard.text_for(42).is_none());
-    }
-
-    #[test]
-    fn focus_loss_dismissal_only_when_another_window_is_foreground() {
-        // Visible and another app is foreground: dismiss.
-        assert!(should_dismiss_on_focus_loss(true, false));
-        // Focus moved to our own WebView2 child (still foreground): keep open.
-        assert!(!should_dismiss_on_focus_loss(true, true));
-        // Already hidden (e.g. user chose an entry): nothing to do.
-        assert!(!should_dismiss_on_focus_loss(false, false));
     }
 
     fn assert_fits_in_work_area(pos: (i32, i32), popup_w: i32, popup_h: i32, work: ScreenRect) {
